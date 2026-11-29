@@ -8,13 +8,25 @@
 #include <string.h>
 #include <pipewire/pipewire.h>
 #include <spa/param/audio/format-utils.h>
+#include "dsp/fx.h"
+
+static int s_pw_inited = 0;
 
 static struct {
     struct pw_thread_loop *loop;
     struct pw_stream *stream;
     VfSink *sink;
-    int pw_inited;
 } g;
+
+static void on_state_changed(void *userdata, enum pw_stream_state old,
+                             enum pw_stream_state state, const char *error)
+{
+    (void)userdata;
+    (void)old;
+    (void)error;
+    if (state == PW_STREAM_STATE_STREAMING && g.sink)
+        vf_sink_flush(g.sink);
+}
 
 static void on_process(void *userdata)
 {
@@ -22,11 +34,13 @@ static void on_process(void *userdata)
     struct pw_buffer *b = pw_stream_dequeue_buffer(g.stream);
     if (!b) return;
     struct spa_buffer *buf = b->buffer;
-    float *dst = (float *)buf->datas[0].data;
-    if (dst) {
-        uint32_t n = buf->datas[0].maxsize / (uint32_t)sizeof(float);
+    if (buf && buf->n_datas > 0 && buf->datas[0].data && buf->datas[0].chunk) {
+        float *dst = (float *)buf->datas[0].data;
+        uint32_t max_samples = buf->datas[0].maxsize / (uint32_t)sizeof(float);
+        uint32_t n = max_samples < (uint32_t)VF_FRAME_SIZE ? max_samples : (uint32_t)VF_FRAME_SIZE;
 #if PW_CHECK_VERSION(0, 3, 49)
-        if (b->requested > 0 && b->requested < n) n = (uint32_t)b->requested;
+        if (b->requested > 0)
+            n = b->requested < max_samples ? (uint32_t)b->requested : max_samples;
 #endif
         vf_sink_read(g.sink, dst, (int)n);
         buf->datas[0].chunk->offset = 0;
@@ -38,6 +52,7 @@ static void on_process(void *userdata)
 
 static const struct pw_stream_events k_events = {
     PW_VERSION_STREAM_EVENTS,
+    .state_changed = on_state_changed,
     .process = on_process,
 };
 
@@ -45,10 +60,14 @@ int vf_vmic_supported(void) { return 1; }
 
 int vf_vmic_start(VfSink *sink)
 {
+    if (!sink) return -1;
+    if (g.loop || g.stream) vf_vmic_stop();
     memset(&g, 0, sizeof g);
     g.sink = sink;
-    pw_init(NULL, NULL);
-    g.pw_inited = 1;
+    if (!s_pw_inited) {
+        pw_init(NULL, NULL);
+        s_pw_inited = 1;
+    }
 
     g.loop = pw_thread_loop_new("mic-thingy-vmic", NULL);
     if (!g.loop) goto fail;
@@ -78,6 +97,7 @@ int vf_vmic_start(VfSink *sink)
     info.position[0] = SPA_AUDIO_CHANNEL_MONO;
     const struct spa_pod *params[1];
     params[0] = spa_format_audio_raw_build(&bld, SPA_PARAM_EnumFormat, &info);
+    if (!params[0]) goto fail;
 
     /* No AUTOCONNECT: the node just sits in the graph as a source until an
      * application (Discord, OBS, pw-record) links to it. */
@@ -98,6 +118,5 @@ void vf_vmic_stop(void)
     if (g.loop) pw_thread_loop_stop(g.loop);
     if (g.stream) pw_stream_destroy(g.stream);
     if (g.loop) pw_thread_loop_destroy(g.loop);
-    if (g.pw_inited) pw_deinit();
     memset(&g, 0, sizeof g);
 }

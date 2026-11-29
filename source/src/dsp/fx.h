@@ -35,6 +35,7 @@ struct Fx {
     int  (*init)(Fx *fx, int sample_rate);                                /* 0 = ok */
     void (*process)(Fx *fx, float *buf, int n, FxFrameCtx *ctx);          /* in place */
     void (*set_param)(Fx *fx, int id, float value);                       /* audio thread */
+    void (*reset)(Fx *fx);                                                /* optional, audio thread (RT-safe) */
     void (*destroy)(Fx *fx);
     const FxParamInfo *params;                                            /* n_params entries */
     int n_params;

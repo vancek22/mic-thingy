@@ -8,6 +8,7 @@
  *   virtual mic         Windows: mic -> chain -> "CABLE Input" (apps pick "CABLE Output")
  *                       Linux:   mic -> chain -> PipeWire source "mic thingy microphone"
  *   virtual mic+monitor as above, plus the processed voice on headphones */
+#include <errno.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -36,9 +37,14 @@ static int choose(const char *what, const VfDeviceList *l, int def)
     else          printf("%s - number: ", what);
     fflush(stdout);
     if (!fgets(line, sizeof line, stdin)) return -2;
-    if (line[0] == '\n') return def >= 0 ? def : -2;
-    int v = atoi(line);
-    return (v >= 0 && v < l->count) ? v : -2;
+    if (line[0] == '\n' || line[0] == '\r') return def >= 0 ? def : -2;
+    char *end = NULL;
+    errno = 0;
+    long v = strtol(line, &end, 10);
+    if (end == line || errno != 0) return -2;
+    while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n') end++;
+    if (*end != '\0') return -2;
+    return (v >= 0 && v < l->count) ? (int)v : -2;
 }
 
 static int ask_number(const char *prompt, int lo, int hi, int def)
@@ -106,9 +112,10 @@ int main(int argc, char **argv)
         else { usage(); return 2; }
     }
 
-    vf_console_init();
+    int rc = 0;
+    float *file_buf = NULL;
     static VfSession s;
-    if (vf_session_init(&s, 0) != 0) { fprintf(stderr, "%s\n", s.error); return 1; }
+    if (vf_session_init(&s, 0) != 0) { fprintf(stderr, "%s\n", s.error); rc = 1; goto cleanup; }
     printf("mic thingy - backend: %s\n", ma_get_backend_name(s.ctx.backend));
     char cfg_path[VF_PATH_MAX];
     if (!no_config && vf_settings_path(cfg_path, sizeof cfg_path) == 0) {
@@ -119,7 +126,7 @@ int main(int argc, char **argv)
     }
     if (preset) {
         if (vf_preset_apply(&s.pipe, preset) == 0) printf("Preset \"%s\" applied\n", preset);
-        else { fprintf(stderr, "Unknown preset \"%s\"\n", preset); return 1; }
+        else { fprintf(stderr, "Unknown preset \"%s\"\n", preset); rc = 1; goto cleanup; }
     }
     printf("\n");
 
@@ -138,16 +145,15 @@ int main(int argc, char **argv)
     c.fixed_callback = fixed;
     c.pro_audio = pro_audio;
     c.capture = -1;
-    float *file_buf = NULL;
     if (in_file) {
         file_buf = vf_wav_read_mono(in_file, VF_SAMPLE_RATE, &c.file_len);
-        if (!file_buf || c.file_len < VF_FRAME_SIZE) { fprintf(stderr, "Cannot read %s\n", in_file); return 1; }
+        if (!file_buf || c.file_len < VF_FRAME_SIZE) { fprintf(stderr, "Cannot read %s\n", in_file); rc = 1; goto cleanup; }
         c.file_src = file_buf;
         printf("Input: file %s (%.1f s, looped)\n", in_file, (double)c.file_len / VF_SAMPLE_RATE);
     } else {
         c.capture = pre_in >= 0 ? (pre_in < s.caps.count ? pre_in : -2)
                                 : choose("Input (microphone)", &s.caps, vf_session_default_mic(&s));
-        if (c.capture == -2) { fprintf(stderr, "Invalid input device.\n"); return 1; }
+        if (c.capture == -2) { fprintf(stderr, "Invalid input device.\n"); rc = 1; goto cleanup; }
     }
 
     if (interactive) {
@@ -161,20 +167,23 @@ int main(int argc, char **argv)
     c.monitor = -1;
     if (c.mode == VF_OUT_HEADPHONES) {
         c.playback = pre_out >= 0 ? (pre_out < s.plays.count ? pre_out : -2) : choose("Output", &s.plays, -1);
-        if (c.playback == -2) { fprintf(stderr, "Invalid output device.\n"); return 1; }
+        if (c.playback == -2) { fprintf(stderr, "Invalid output device.\n"); rc = 1; goto cleanup; }
     }
     if (c.mode == VF_OUT_VMIC_MONITOR) {
         c.monitor = pre_mon >= 0 ? (pre_mon < s.plays.count ? pre_mon : -2) : choose("Monitor (headphones)", &s.plays, -1);
-        if (c.monitor < 0) { fprintf(stderr, "Invalid monitor device.\n"); return 1; }
+        if (c.monitor < 0) { fprintf(stderr, "Invalid monitor device.\n"); rc = 1; goto cleanup; }
     }
 
     for (int k = 0; k < ncmd; k++) vf_cmd_execute(&s.pipe, cmds[k], stdout);
 
     if (vf_session_start(&s, &c) != 0) {
         fprintf(stderr, "%s\n", s.error);
-        vf_session_free(&s);
-        return 1;
+        rc = 1;
+        goto cleanup;
     }
+
+    vf_console_init();
+    atexit(vf_console_restore);
 
     vf_sleep_ms(150);                        /* let the first callbacks run (FIFO pre-fill) */
     char lat[160];
@@ -256,7 +265,8 @@ int main(int argc, char **argv)
             engine_latency_report(&s.eng, rep, sizeof rep);
             printf("\n%s", rep);
         }
-        if (seconds > 0 && ++ticks * 0.05 >= seconds) running = 0;
+        ticks++;
+        if (seconds > 0 && ticks * 0.05 >= seconds) running = 0;
     }
 
     printf("\n");
@@ -270,8 +280,9 @@ int main(int argc, char **argv)
                atomic_load(&s.mon_sink.underruns), atomic_load(&s.mon_sink.overruns),
                atomic_load(&s.mon_sink.dropped), atomic_load(&s.mon_sink.repeated));
     printf("engine: underruns %u, overruns %u\n", atomic_load(&s.eng.underruns), atomic_load(&s.eng.overruns));
+cleanup:
     vf_session_free(&s);
     free(file_buf);
     vf_console_restore();
-    return 0;
+    return rc;
 }

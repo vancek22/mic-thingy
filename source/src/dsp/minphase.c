@@ -58,6 +58,12 @@ static void ifft(VfMinPhase *mp)
 
 void vf_minphase_design(VfMinPhase *mp, const float *gains, int n_gains, float *h)
 {
+    if (!mp || !h) return;
+    if (!gains || n_gains < 2) {
+        memset(h, 0, sizeof(float) * VF_MP_TAPS);
+        h[0] = gains && n_gains == 1 ? (gains[0] < 0.001f ? 0.001f : gains[0]) : 1.0f;
+        return;
+    }
     /* last non-zero gain: the model leaves the bins above 20 kHz at 0 */
     int last = n_gains - 1;
     while (last > 0 && gains[last] <= 1e-6f) last--;

@@ -59,6 +59,7 @@ static void de_process(Fx *fx, float *buf, int n, FxFrameCtx *ctx)
 
 static void de_set_param(Fx *fx, int id, float v)
 {
+    if (id < 0 || id >= (int)(sizeof k_params / sizeof k_params[0])) return;
     DeState *s = (DeState *)fx->state;
     v = vf_clampf(v, k_params[id].min, k_params[id].max);
     if (id == DEESS_FREQ) {

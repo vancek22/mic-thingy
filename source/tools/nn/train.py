@@ -101,7 +101,7 @@ def main():
     model = L.Denoiser(a.hidden)
     print("params:", sum(p.numel() for p in model.parameters()), flush=True)
     if a.resume:
-        model.load_state_dict(torch.load(a.resume)["model"])
+        model.load_state_dict(torch.load(a.resume, weights_only=True)["model"])
 
     trains = [a.train] + ([a.train2] if a.train2 else [])
     dl = DataLoader(Stream(trains, seed=1, seconds=a.seconds), batch_size=a.batch, num_workers=a.workers, prefetch_factor=4,

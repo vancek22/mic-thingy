@@ -17,7 +17,7 @@ static void w32(FILE *f, unsigned v) { w16(f, v & 0xFFFF); w16(f, v >> 16); }
 
 int main(int argc, char **argv)
 {
-    if (argc < 2) { fprintf(stderr, "usage: make_icon out.ico [preview.tga]\n"); return 2; }
+    if (argc < 2) { fprintf(stderr, "usage: make_icon out.ico [preview.png]\n"); return 2; }
     static const int sizes[] = { 16, 20, 24, 32, 40, 48, 64, 128, 256 };
     const int n = (int)(sizeof sizes / sizeof sizes[0]);
     FILE *f = fopen(argv[1], "wb");
@@ -40,6 +40,7 @@ int main(int argc, char **argv)
     for (int i = 0; i < n; i++) {
         const int s = sizes[i];
         unsigned char *px = (unsigned char *)malloc((size_t)s * s * 4);
+        if (!px) { fprintf(stderr, "out of memory\n"); fclose(f); return 1; }
         vf_icon_render(px, s, 1);
         w32(f, 40); w32(f, (unsigned)s); w32(f, (unsigned)s * 2);   /* BITMAPINFOHEADER (height x2) */
         w16(f, 1); w16(f, 32); w32(f, 0); w32(f, (unsigned)s * s * 4);
@@ -62,8 +63,14 @@ int main(int argc, char **argv)
         const int s = dash ? atoi(dash + 1) : 0;
         if (s < 16 || s > 4096) { fprintf(stderr, "skip %s (want name-<size>.png)\n", name); continue; }
         unsigned char *px = (unsigned char *)malloc((size_t)s * s * 4);
+        if (!px) { fprintf(stderr, "out of memory\n"); return 1; }
         vf_icon_render(px, s, 1);
-        if (stbi_write_png(name, s, s, 4, px, s * 4)) printf("wrote %s\n", name);
+        if (!stbi_write_png(name, s, s, 4, px, s * 4)) {
+            fprintf(stderr, "cannot write %s\n", name);
+            free(px);
+            return 1;
+        }
+        printf("wrote %s\n", name);
         free(px);
     }
     return 0;

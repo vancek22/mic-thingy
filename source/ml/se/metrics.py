@@ -58,8 +58,12 @@ class Dnsmos:
         return p_sig(sig_), p_bak(bak), p_ovr(ovr)
 
     def __call__(self, x: np.ndarray, sr: int) -> Dict[str, float]:
+        if len(x) == 0:
+            return {"dnsmos_sig": 0.0, "dnsmos_bak": 0.0, "dnsmos_ovrl": 0.0}
         x = A.resample(x, sr, 16000)
         win = int(9.01 * 16000)
+        if len(x) == 0:
+            return {"dnsmos_sig": 0.0, "dnsmos_bak": 0.0, "dnsmos_ovrl": 0.0}
         if len(x) < win:
             x = np.tile(x, int(np.ceil(win / max(1, len(x)))))
         hop = 16000
@@ -68,6 +72,8 @@ class Dnsmos:
             seg = x[s:s + win].astype(np.float32)[None]
             out = self.sess.run(None, {self.inp: seg})[0][0]
             res.append(self._poly(*out))
+        if not res:
+            return {"dnsmos_sig": 0.0, "dnsmos_bak": 0.0, "dnsmos_ovrl": 0.0}
         r = np.mean(res, 0)
         return {"dnsmos_sig": float(r[0]), "dnsmos_bak": float(r[1]), "dnsmos_ovrl": float(r[2])}
 

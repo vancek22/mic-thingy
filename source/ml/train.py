@@ -117,12 +117,13 @@ def main():
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
     step, best = 0, -1e9
     if a.resume:
-        ck = torch.load(a.resume, map_location=device, weights_only=False)
+        ck = torch.load(a.resume, map_location=device, weights_only=True)
         model.load_state_dict(ck["model"])
         if ck.get("opt"):
             opt.load_state_dict(ck["opt"])
             sched.load_state_dict(ck["sched"])
-        step, best = ck["step"], ck.get("best") or -1e9
+        step = ck["step"]
+        best = ck["best"] if ck.get("best") is not None else -1e9
         print(f"resumed at step {step}", flush=True)
     elif hasattr(model, "set_normalisation"):                # nsnet: feature standardisation from real batches
         feats = [model.features(stft(next(it)[0].to(device))) for _ in range(4)]
@@ -130,48 +131,47 @@ def main():
 
     log_path = os.path.join(t.out_dir, "log.csv")
     new_log = not os.path.exists(log_path) or not a.resume
-    logf = open(log_path, "w" if new_log else "a", newline="")
-    log = csv.writer(logf)
-    if new_log:
-        log.writerow(["step", "time_s", "lr", "loss", "mrstft", "sisdr", "spec", "vad", "val_sisdr", "val_sisdr_gain", "real_dnsmos_ovrl"])
-    t0, run = time.time(), None
-    model.train()
-    while step < t.steps:
-        noisy, clean, vad = (z.to(device, non_blocking=True) for z in next(it))
-        X, Xc = stft(noisy), stft(clean)
-        with torch.autocast(device.type, dtype=torch.float16, enabled=use_amp):
-            Y, extras = model(X)
-        Y = Y.to(torch.complex64)
-        est = stft.inverse(Y, noisy.shape[-1])
-        loss, parts = crit(est, clean, noisy, Y, Xc, extras, vad, model.speech_bins)
-        opt.zero_grad(set_to_none=True)
-        scaler.scale(loss).backward()
-        scaler.unscale_(opt)
-        torch.nn.utils.clip_grad_norm_(model.parameters(), t.grad_clip)
-        scaler.step(opt)
-        scaler.update()
-        sched.step()
-        step += 1
-        run = loss.item() if run is None else 0.98 * run + 0.02 * loss.item()
-        if step % t.log_every == 0:
-            print(f"step {step} loss {run:.4f} " + " ".join(f"{k} {v:.3f}" for k, v in parts.items())
-                  + f" lr {sched.get_last_lr()[0]:.2e} {time.time() - t0:.0f}s", flush=True)
-            log.writerow([step, round(time.time() - t0), sched.get_last_lr()[0], run, parts.get("mrstft"),
-                          parts.get("sisdr"), parts.get("spec"), parts.get("vad"), "", "", ""])
-            logf.flush()
-        if step % t.val_every == 0 or step == t.steps:
-            ex = os.path.join(t.out_dir, "examples", f"step{step:06d}")
-            r = validate(model, stft, val_pairs, cfg, device, ex, dnsmos)
-            print(f"VAL step {step}: " + ", ".join(f"{k} {v:.3f}" for k, v in r.items()), flush=True)
-            log.writerow([step, round(time.time() - t0), "", "", "", "", "", "", r["val_sisdr"], r["val_sisdr_gain"],
-                          r.get("real_dnsmos_ovrl", "")])
-            logf.flush()
-            if r["val_sisdr"] > best:
-                best = r["val_sisdr"]
-                checkpoint.save(os.path.join(t.out_dir, "best.pt"), model, cfg, step, best=best)
-        if step % t.ckpt_every == 0 or step == t.steps:
-            checkpoint.save(os.path.join(t.out_dir, "last.pt"), model, cfg, step, opt, sched, best)
-    logf.close()
+    with open(log_path, "w" if new_log else "a", newline="") as logf:
+        log = csv.writer(logf)
+        if new_log:
+            log.writerow(["step", "time_s", "lr", "loss", "mrstft", "sisdr", "spec", "vad", "val_sisdr", "val_sisdr_gain", "real_dnsmos_ovrl"])
+        t0, run = time.time(), None
+        model.train()
+        while step < t.steps:
+            noisy, clean, vad = (z.to(device, non_blocking=True) for z in next(it))
+            X, Xc = stft(noisy), stft(clean)
+            with torch.autocast(device.type, dtype=torch.float16, enabled=use_amp):
+                Y, extras = model(X)
+            Y = Y.to(torch.complex64)
+            est = stft.inverse(Y, noisy.shape[-1])
+            loss, parts = crit(est, clean, noisy, Y, Xc, extras, vad, model.speech_bins)
+            opt.zero_grad(set_to_none=True)
+            scaler.scale(loss).backward()
+            scaler.unscale_(opt)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), t.grad_clip)
+            scaler.step(opt)
+            scaler.update()
+            sched.step()
+            step += 1
+            run = loss.item() if run is None else 0.98 * run + 0.02 * loss.item()
+            if step % t.log_every == 0:
+                print(f"step {step} loss {run:.4f} " + " ".join(f"{k} {v:.3f}" for k, v in parts.items())
+                      + f" lr {sched.get_last_lr()[0]:.2e} {time.time() - t0:.0f}s", flush=True)
+                log.writerow([step, round(time.time() - t0), sched.get_last_lr()[0], run, parts.get("mrstft"),
+                              parts.get("sisdr"), parts.get("spec"), parts.get("vad"), "", "", ""])
+                logf.flush()
+            if step % t.val_every == 0 or step == t.steps:
+                ex = os.path.join(t.out_dir, "examples", f"step{step:06d}")
+                r = validate(model, stft, val_pairs, cfg, device, ex, dnsmos)
+                print(f"VAL step {step}: " + ", ".join(f"{k} {v:.3f}" for k, v in r.items()), flush=True)
+                log.writerow([step, round(time.time() - t0), "", "", "", "", "", "", r["val_sisdr"], r["val_sisdr_gain"],
+                              r.get("real_dnsmos_ovrl", "")])
+                logf.flush()
+                if r["val_sisdr"] > best:
+                    best = r["val_sisdr"]
+                    checkpoint.save(os.path.join(t.out_dir, "best.pt"), model, cfg, step, best=best)
+            if step % t.ckpt_every == 0 or step == t.steps:
+                checkpoint.save(os.path.join(t.out_dir, "last.pt"), model, cfg, step, opt, sched, best)
 
 
 if __name__ == "__main__":

@@ -23,16 +23,19 @@ void pipeline_init(Pipeline *p)
     atomic_init(&p->vad, 0.0f);
     atomic_init(&p->gate_gain, 1.0f);
     atomic_init(&p->comp_gr_db, 0.0f);
-    for (int i = 0; i < VF_MAX_FX; i++)
+    for (int i = 0; i < VF_MAX_FX; i++) {
+        p->was_bypassed[i] = 0;
         for (int j = 0; j < VF_MAX_PARAMS; j++) {
             atomic_init(&p->params[i][j], 0.0f);
             p->applied[i][j] = 0.0f;
         }
+    }
 }
 
 int pipeline_add(Pipeline *p, Fx *fx)
 {
     if (p->count >= VF_MAX_FX || fx->n_params > VF_MAX_PARAMS) return -1;
+    p->was_bypassed[p->count] = atomic_load(&fx->bypass) ? 1 : 0;
     p->fx[p->count++] = fx;
     return 0;
 }
@@ -66,6 +69,7 @@ int pipeline_start(Pipeline *p, int sample_rate)
             p->applied[i][j] = def;
             if (fx->set_param) fx->set_param(fx, j, def);
         }
+        p->was_bypassed[i] = atomic_load(&fx->bypass) ? 1 : 0;
     }
     return 0;
 }
@@ -78,7 +82,7 @@ void pipeline_stop(Pipeline *p)
 
 int pipeline_set_param(Pipeline *p, int fi, int id, float value)
 {
-    if (fi < 0 || fi >= p->count || id < 0 || id >= p->fx[fi]->n_params || isnan(value))
+    if (!p || fi < 0 || fi >= p->count || id < 0 || id >= p->fx[fi]->n_params || isnan(value))
         return -1;
     const FxParamInfo *pi = &p->fx[fi]->params[id];
     atomic_store_explicit(&p->params[fi][id], vf_clampf(value, pi->min, pi->max),
@@ -88,6 +92,7 @@ int pipeline_set_param(Pipeline *p, int fi, int id, float value)
 
 float pipeline_get_param(const Pipeline *p, int fi, int id)
 {
+    if (!p || fi < 0 || fi >= p->count || id < 0 || id >= p->fx[fi]->n_params) return 0.0f;
     return atomic_load_explicit(&((Pipeline *)p)->params[fi][id], memory_order_relaxed);
 }
 
@@ -154,18 +159,24 @@ static void mute_and_mix(Pipeline *p, float *buf, const FxFrameCtx *ctx)
             buf[i] *= g0 + (target - g0) * ((float)(i + 1) / (float)VF_FRAME_SIZE);
         p->mute_gain = target;
     }
-    const int voice = ctx->vad_valid ? ctx->vad_prob > 0.5f : p->mute_gain > 0.5f && peak_of(buf, VF_FRAME_SIZE) > 0.01f;
+    const int voice = p->mute_gain > 0.5f && (ctx->vad_valid ? ctx->vad_prob > 0.5f : peak_of(buf, VF_FRAME_SIZE) > 0.01f);
     for (int m = 0; m < p->n_mix; m++) {
         MixSource *src = p->mix[m];
         float tmp[VF_FRAME_SIZE];
         src->read(src->ctx, tmp, VF_FRAME_SIZE);
+        for (int i = 0; i < VF_FRAME_SIZE; i++)
+            if (!isfinite(tmp[i])) tmp[i] = 0.0f;
+        const float prev_duck = src->duck_state;
         const float duck = atomic_load_explicit(&src->duck, memory_order_relaxed);
         const float want = voice ? duck : 1.0f;
-        const float k = want < src->duck_state ? 0.5f : 0.1f;            /* quick duck, slower recovery (per frame) */
-        src->duck_state += (want - src->duck_state) * k;
-        const float g = atomic_load_explicit(&src->gain, memory_order_relaxed) * src->duck_state;
+        const float k = want < prev_duck ? 0.5f : 0.1f;            /* quick duck, slower recovery (per frame) */
+        src->duck_state = prev_duck + (want - prev_duck) * k;
+        const float gain = atomic_load_explicit(&src->gain, memory_order_relaxed);
+        const float g0 = gain * prev_duck;
+        const float g1 = gain * src->duck_state;
         float pk = 0.0f;
         for (int i = 0; i < VF_FRAME_SIZE; i++) {
+            const float g = g0 + (g1 - g0) * ((float)(i + 1) / (float)VF_FRAME_SIZE);
             const float v = tmp[i] * g;
             buf[i] += v;
             if (fabsf(v) > pk) pk = fabsf(v);
@@ -176,6 +187,9 @@ static void mute_and_mix(Pipeline *p, float *buf, const FxFrameCtx *ctx)
 
 void pipeline_process(Pipeline *p, float *buf)
 {
+    for (int i = 0; i < VF_FRAME_SIZE; i++)
+        if (!isfinite(buf[i])) buf[i] = 0.0f;
+
     FxFrameCtx ctx;
     memset(&ctx, 0, sizeof ctx);
     ctx.gate_gain = 1.0f;
@@ -203,13 +217,26 @@ void pipeline_process(Pipeline *p, float *buf)
         for (int i = 0; i < p->count; i++) {
             Fx *fx = p->fx[i];
             if (i == p->mix_before) { mute_and_mix(p, buf, &ctx); mixed = 1; }
-            if (!atomic_load_explicit(&fx->bypass, memory_order_relaxed))
+            const int byp = atomic_load_explicit(&fx->bypass, memory_order_relaxed);
+            if (!byp) {
+                if (p->was_bypassed[i]) {
+                    p->was_bypassed[i] = 0;
+                    if (fx->reset) fx->reset(fx);
+                }
                 fx->process(fx, buf, VF_FRAME_SIZE, &ctx);
+            } else {
+                p->was_bypassed[i] = 1;
+            }
         }
+    } else {
+        for (int i = 0; i < p->count; i++) p->was_bypassed[i] = 1;
     }
     if (!mixed) {                       /* chain bypassed (or no mix point): same mute and bus, then a hard safety clip */
         mute_and_mix(p, buf, &ctx);
-        for (int i = 0; i < VF_FRAME_SIZE; i++) buf[i] = buf[i] > 1.0f ? 1.0f : buf[i] < -1.0f ? -1.0f : buf[i];
+        for (int i = 0; i < VF_FRAME_SIZE; i++) {
+            const float x = buf[i];
+            buf[i] = !isfinite(x) ? 0.0f : x > 1.0f ? 1.0f : x < -1.0f ? -1.0f : x;
+        }
     }
 
     atomic_store_explicit(&p->peak_out, peak_of(buf, VF_FRAME_SIZE), memory_order_relaxed);

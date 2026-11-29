@@ -13,25 +13,29 @@
 #define VF_VMIC_SHM_H
 
 #include <stdatomic.h>
+#include <stddef.h>
+#include <stdint.h>
 
 #define VF_VMIC_MAGIC   0x434D4656u      /* "VFMC" */
 #define VF_VMIC_VERSION 1u
+#define VF_VMIC_MIN_CAP 256u
+#define VF_VMIC_MAX_CAP (1u << 20)
 
 typedef struct VfVmicShared {
-    unsigned magic;
-    unsigned version;
-    unsigned capacity;               /* samples, power of two */
-    unsigned rate;                   /* Hz, 48000 */
-    atomic_uint write_pos;           /* application -> driver */
-    atomic_uint read_pos;            /* driver -> application */
-    atomic_uint underruns;           /* driver found the ring empty */
-    atomic_uint overruns;            /* application found the ring full */
-    atomic_uint client_alive;        /* application heartbeat counter (driver may fade out when it stops) */
-    float data[1];                   /* capacity samples follow */
+    uint32_t magic;
+    uint32_t version;
+    uint32_t capacity;               /* samples, power of two */
+    uint32_t rate;                   /* Hz, 48000 */
+    _Atomic uint32_t write_pos;      /* application -> driver */
+    _Atomic uint32_t read_pos;       /* driver -> application */
+    _Atomic uint32_t underruns;      /* driver found the ring empty */
+    _Atomic uint32_t overruns;       /* application found the ring full */
+    _Atomic uint32_t client_alive;   /* application heartbeat counter (driver may fade out when it stops) */
+    float data[];                    /* capacity samples follow */
 } VfVmicShared;
 
-/* Bytes needed for a ring of `capacity` samples. */
-unsigned long vf_vmic_shm_size(unsigned capacity);
+/* Bytes needed for a ring of `capacity` samples (0 if invalid/overflow). */
+size_t vf_vmic_shm_size(unsigned capacity);
 /* Initialises a header in caller-provided memory (driver: the section; tests: malloc). */
 void vf_vmic_shm_init(VfVmicShared *s, unsigned capacity, unsigned rate);
 int  vf_vmic_shm_valid(const VfVmicShared *s);

@@ -46,6 +46,7 @@ static void guard_process(Fx *fx, float *buf, int n, FxFrameCtx *ctx)
 
 static void guard_set_param(Fx *fx, int id, float v)
 {
+    if (id < 0 || id >= (int)(sizeof k_params / sizeof k_params[0])) return;
     GuardState *s = (GuardState *)fx->state;
     v = vf_clampf(v, k_params[id].min, k_params[id].max);
     if (id == GUARD_THRESHOLD_DB) s->thr = vf_db_to_lin(v);

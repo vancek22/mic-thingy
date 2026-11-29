@@ -132,7 +132,8 @@ int main(int argc, char **argv)
         {   /* envelope check over the whole recording: 10 ms frame levels (dB), lag -1 s .. +3 s */
             const int F = 480;
             long nf = n / F;
-            double *em = (double *)malloc((size_t)nf * sizeof *em), *er = (double *)malloc((size_t)nf * sizeof *er);
+            double *em = (double *)malloc((size_t)(nf > 0 ? nf : 1) * sizeof *em), *er = (double *)malloc((size_t)(nf > 0 ? nf : 1) * sizeof *er);
+            if (!em || !er) { fprintf(stderr, "out of memory\n"); free(em); free(er); free(m); free(r); return 1; }
             for (long f = 0; f < nf; f++) { em[f] = rms_db(m + f * F, F); er[f] = rms_db(r + f * F, F); }
             double bc = -2; long bl = 0;
             for (long lag = -100; lag <= 300; lag++) {
@@ -182,7 +183,7 @@ int main(int argc, char **argv)
     l.rec_len = l.far_len + (long)((tail + 2.0) * SR);
     l.mic = (float *)calloc((size_t)l.rec_len, sizeof(float));
     l.ref = (float *)calloc((size_t)l.rec_len, sizeof(float));
-    if (!l.mic || !l.ref) return 1;
+    if (!l.mic || !l.ref) { fprintf(stderr, "out of memory\n"); free(l.far); free(l.mic); free(l.ref); ma_context_uninit(&ctx); return 1; }
     atomic_init(&l.play_pos, 0); atomic_init(&l.mic_pos, 0); atomic_init(&l.ref_pos, 0);
 
     ma_device dm, dr, dp;
@@ -201,10 +202,21 @@ int main(int argc, char **argv)
 
     printf("mic: %s\nplayback + loopback: %s\nfar-end: %.1f s, gain %.2f\n", cap.dev[ci].name, pb.dev[pi].name,
            (double)l.far_len / SR, (double)gain);
-    ma_device_start(&dm);
-    ma_device_start(&dr);
+    if (ma_device_start(&dm) != MA_SUCCESS || ma_device_start(&dr) != MA_SUCCESS) {
+        fprintf(stderr, "cannot start capture/loopback devices\n");
+        ma_device_uninit(&dp); ma_device_uninit(&dr); ma_device_uninit(&dm);
+        ma_context_uninit(&ctx);
+        free(l.far); free(l.mic); free(l.ref);
+        return 1;
+    }
     vf_sleep_ms(500);                       /* captures run first, so the start of the far-end is recorded */
-    ma_device_start(&dp);
+    if (ma_device_start(&dp) != MA_SUCCESS) {
+        fprintf(stderr, "cannot start playback device\n");
+        ma_device_uninit(&dp); ma_device_uninit(&dr); ma_device_uninit(&dm);
+        ma_context_uninit(&ctx);
+        free(l.far); free(l.mic); free(l.ref);
+        return 1;
+    }
     while (atomic_load(&l.play_pos) < l.far_len + (long)(tail * SR)) vf_sleep_ms(20);
     ma_device_uninit(&dp);
     ma_device_uninit(&dr);

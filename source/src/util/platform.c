@@ -29,6 +29,7 @@ FILE *vf_fopen(const char *path, const char *mode)
 
 int vf_mkdir_p(const char *path)
 {
+    if (!path || !path[0]) return -1;
     wchar_t wp[VF_PATH_MAX];
     if (to_w(path, wp, VF_PATH_MAX)) return -1;
     for (wchar_t *p = wp + 1; *p; p++) {
@@ -322,6 +323,7 @@ int vf_startmenu_set(int enable)
 #else
 #include <dirent.h>
 #include <errno.h>
+#include <limits.h>
 #include <signal.h>
 #include <strings.h>
 #include <sys/stat.h>
@@ -331,6 +333,7 @@ FILE *vf_fopen(const char *path, const char *mode) { return fopen(path, mode); }
 
 int vf_mkdir_p(const char *path)
 {
+    if (!path || !path[0]) return -1;
     char tmp[VF_PATH_MAX];
     if (strlen(path) >= sizeof tmp) return -1;
     strcpy(tmp, path);
@@ -358,6 +361,7 @@ unsigned long vf_current_pid(void) { return (unsigned long)getpid(); }
 
 int vf_wait_pid(unsigned long pid, int timeout_ms)
 {
+    if (pid == 0 || pid > (unsigned long)INT_MAX) return -1;
     for (int waited = 0; waited <= timeout_ms; waited += 50) {
         if (kill((pid_t)pid, 0) != 0 && errno == ESRCH) return 0;
         usleep(50 * 1000);
@@ -411,10 +415,13 @@ int vf_list_files(const char *dir, const char *ext, void (*fn)(const char *, voi
     const size_t el = strlen(ext);
     struct dirent *e;
     while ((e = readdir(d)) != NULL) {
-        char name[512];
+        char name[512], full[VF_PATH_MAX];
         snprintf(name, sizeof name, "%s", e->d_name);
         size_t l = strlen(name);
         if (name[0] == '.' || l <= el || strcasecmp(name + l - el, ext) != 0) continue;
+        if ((size_t)snprintf(full, sizeof full, "%s/%s", dir, e->d_name) >= sizeof full) continue;
+        struct stat st;
+        if (stat(full, &st) != 0 || !S_ISREG(st.st_mode)) continue;
         name[l - el] = '\0';
         fn(name, user);
         count++;
@@ -425,8 +432,9 @@ int vf_list_files(const char *dir, const char *ext, void (*fn)(const char *, voi
 
 int vf_executable_path(char *out, size_t n)
 {
+    if (!out || n < 2) return -1;
     ssize_t l = readlink("/proc/self/exe", out, n - 1);
-    if (l <= 0) return -1;
+    if (l <= 0 || (size_t)l >= n - 1) return -1;
     out[l] = '\0';
     return 0;
 }
@@ -460,7 +468,8 @@ int vf_autostart_set_named(const char *name, int enable)
      * which itself is written doubled, and % starts a field code. A path with a line break cannot be written. */
     char q[2 * VF_PATH_MAX + 8];
     size_t o = 0;
-    for (const char *c = exe; *c && o + 6 < sizeof q; c++) {
+    for (const char *c = exe; *c; c++) {
+        if (o + 6 >= sizeof q) return -1;
         if ((unsigned char)*c < 0x20) return -1;
         if (*c == '\\') { memcpy(q + o, "\\\\\\\\", 4); o += 4; }
         else if (*c == '"' || *c == '`' || *c == '$') { q[o++] = '\\'; q[o++] = '\\'; q[o++] = *c; }
@@ -498,13 +507,21 @@ int vf_documents_dir(char *out, size_t n)
 {
     char base[VF_PATH_MAX] = "";
 #ifdef _WIN32
-    const char *h = getenv("USERPROFILE");
-    if (h && h[0]) snprintf(base, sizeof base, "%s\\Documents\\mic thingy", h);
+    wchar_t wdoc[MAX_PATH];
+    char doc[VF_PATH_MAX] = "";
+    if (SHGetFolderPathW(NULL, CSIDL_PERSONAL, NULL, 0, wdoc) == S_OK && to_u8(wdoc, doc, sizeof doc) == 0 && doc[0]) {
+        if ((size_t)snprintf(base, sizeof base, "%s\\mic thingy", doc) >= sizeof base) base[0] = '\0';
+    } else {
+        const wchar_t *h = _wgetenv(L"USERPROFILE");
+        if (h && h[0] && to_u8(h, doc, sizeof doc) == 0 && doc[0]) {
+            if ((size_t)snprintf(base, sizeof base, "%s\\Documents\\mic thingy", doc) >= sizeof base) base[0] = '\0';
+        }
+    }
 #else
     const char *h = getenv("HOME");
-    if (h && h[0]) snprintf(base, sizeof base, "%s/Documents/mic thingy", h);
+    if (h && h[0] && (size_t)snprintf(base, sizeof base, "%s/Documents/mic thingy", h) >= sizeof base) base[0] = '\0';
 #endif
-    if (base[0] && vf_mkdir_p(base) == 0) { snprintf(out, n, "%s", base); return 0; }
+    if (base[0] && vf_mkdir_p(base) == 0) { return (size_t)snprintf(out, n, "%s", base) < n ? 0 : -1; }
     return vf_config_dir(out, n);
 }
 

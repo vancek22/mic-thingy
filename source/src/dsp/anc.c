@@ -49,6 +49,7 @@ float vf_anc_tick(VfAnc *a, float x, float e, int adapt)
 
 void vf_anc_identify(float *sec_out, int sec_taps, VfAncPlant plant, void *ctx, int samples)
 {
+    if (!sec_out || !plant || sec_taps <= 0) return;
     float h[VF_ANC_MAX_SEC] = { 0 }, xb[VF_ANC_MAX_SEC] = { 0 };
     if (sec_taps > VF_ANC_MAX_SEC) sec_taps = VF_ANC_MAX_SEC;
     unsigned s = 987654321u;

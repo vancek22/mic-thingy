@@ -1,5 +1,6 @@
 #include "app/soundboard.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -57,7 +58,7 @@ int vf_board_load_samples(VfSoundboard *b, int slot, const float *x, long n, con
     if (!pcm) return -3;
     for (long i = 0; i < n; i++) {
         float v = x[i] * 32767.0f;
-        pcm[i] = (short)(v > 32767.0f ? 32767 : v < -32768.0f ? -32768 : v);
+        pcm[i] = !isfinite(v) ? 0 : (short)(v > 32767.0f ? 32767 : v < -32768.0f ? -32768 : v);
     }
     VfClip *c = &b->clip[slot];
     quiesce(c);
@@ -123,8 +124,10 @@ void vf_board_read(void *ctx, float *dst, int n)
                 int m = n;
                 if (pos + m > c->len) m = (int)(c->len - pos);
                 for (int i = 0; i < m; i++) dst[i] += (float)c->pcm[pos + i] * (1.0f / 32768.0f);
-                pos += m;
-                atomic_store_explicit(&c->pos, pos >= c->len ? -1 : pos, memory_order_relaxed);
+                const long next = (pos + m >= c->len) ? -1 : (pos + m);
+                long expected = pos;
+                atomic_compare_exchange_strong_explicit(&c->pos, &expected, next,
+                                                        memory_order_relaxed, memory_order_relaxed);
             }
         }
         atomic_store(&c->busy, 0);

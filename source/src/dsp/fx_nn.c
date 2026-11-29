@@ -32,10 +32,11 @@ typedef struct {
 
 static int nn_init(Fx *fx, int sr)
 {
+    const VfNnWeights *w = fx->state ? (const VfNnWeights *)fx->state : &vf_nn_default;
+    fx->state = NULL;
     if (sr != VF_SAMPLE_RATE) return -1;
     NnState *s = (NnState *)calloc(1, sizeof *s);
     if (!s) return -1;
-    const VfNnWeights *w = fx->state ? (const VfNnWeights *)fx->state : &vf_nn_default;
     if (vf_nn_init(&s->nn, w) != 0 || vf_erbdf_init(&s->erb, &vf_erbdf_default) != 0) { free(s); return -1; }
     vf_fft_init(&s->fft);
     for (int i = 0; i < FN; i++) {
@@ -116,6 +117,16 @@ static void nn_set_param(Fx *fx, int id, float v)
     }
 }
 
+static void nn_reset(Fx *fx)
+{
+    NnState *s = (NnState *)fx->state;
+    if (!s) return;
+    vf_nn_reset(&s->nn);
+    vf_erbdf_reset(&s->erb);
+    memset(s->prev, 0, sizeof s->prev);
+    memset(s->ola, 0, sizeof s->ola);
+}
+
 static void nn_destroy(Fx *fx)
 {
     free(fx->state);
@@ -129,6 +140,7 @@ void fx_nn_make(Fx *fx)
     fx->init = nn_init;
     fx->process = nn_process;
     fx->set_param = nn_set_param;
+    fx->reset = nn_reset;
     fx->destroy = nn_destroy;
     fx->params = k_params;
     fx->n_params = (int)(sizeof k_params / sizeof k_params[0]);

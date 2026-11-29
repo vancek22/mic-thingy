@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
+#include "util/console.h"
 
 #if defined(__SSE__) || defined(_M_X64)
 #include <xmmintrin.h>
@@ -14,7 +15,9 @@
 
 int vf_capture_init(VfCapture *c, long len)
 {
+    if (!c) return -1;
     memset(c, 0, sizeof *c);
+    if (len <= 0) return -1;
     c->raw = (float *)calloc((size_t)len, sizeof(float));
     c->proc = (float *)calloc((size_t)len, sizeof(float));
     if (!c->raw || !c->proc) { vf_capture_free(c); return -1; }
@@ -46,38 +49,8 @@ static void capture_push(VfCapture *c, const float *raw, const float *proc, int 
     atomic_store_explicit(&c->pos, pos + n, memory_order_release);
 }
 
-void engine_process_block(Engine *e, float *out, const float *in, unsigned frames)
+static void engine_process_chunk(Engine *e, float *out, const float *in, unsigned frames)
 {
-#ifdef VF_HAVE_SSE
-    if (!e->ftz_set) {                       /* flush denormals: stable CPU load */
-        _mm_setcsr(_mm_getcsr() | 0x8040);   /* FTZ | DAZ */
-        e->ftz_set = 1;
-    }
-#endif
-
-    /* First callback: pre-fill the output FIFO with the minimum silence that
-     * keeps a constant block size B from ever starving: 480 - gcd(B, 480).
-     * (0 for B = 480, up to 479 otherwise.) If block sizes vary later, a starved
-     * callback outputs silence without consuming, which raises the buffer level
-     * permanently - a one-off glitch, then stable. */
-    if (!e->started) {
-        if (out) {
-            unsigned a = frames, b = VF_FRAME_SIZE;
-            while (b) { unsigned t = a % b; a = b; b = t; }
-            e->prime_samples = a ? VF_FRAME_SIZE - (int)a : 0;
-        }
-        e->out_head = 0;
-        e->out_count = e->prime_samples;      /* out_fifo is zeroed at init */
-        e->started = 1;
-    }
-
-    /* diagnostics: callback block sizes (relaxed atomics, single writer) */
-    atomic_store_explicit(&e->blk_last, frames, memory_order_relaxed);
-    if (frames < atomic_load_explicit(&e->blk_min, memory_order_relaxed))
-        atomic_store_explicit(&e->blk_min, frames, memory_order_relaxed);
-    if (frames > atomic_load_explicit(&e->blk_max, memory_order_relaxed))
-        atomic_store_explicit(&e->blk_max, frames, memory_order_relaxed);
-
     /* 1) capture -> accumulator -> pipeline -> taps + output FIFO */
     for (unsigned i = 0; i < frames; i++) {
         e->in_acc[e->in_count++] = in[i];
@@ -122,11 +95,72 @@ void engine_process_block(Engine *e, float *out, const float *in, unsigned frame
             atomic_fetch_add_explicit(&e->underruns, 1, memory_order_relaxed);
         }
     }
-    /* FIFO fill left over = extra delay the re-chunking adds right now */
-    if (e->out_count < atomic_load_explicit(&e->fifo_min, memory_order_relaxed))
-        atomic_store_explicit(&e->fifo_min, e->out_count, memory_order_relaxed);
-    if (e->out_count > atomic_load_explicit(&e->fifo_max, memory_order_relaxed))
-        atomic_store_explicit(&e->fifo_max, e->out_count, memory_order_relaxed);
+}
+
+void engine_process_block(Engine *e, float *out, const float *in, unsigned frames)
+{
+    if (!e || !e->pipe) return;
+
+    const unsigned seq = atomic_load_explicit(&e->cb_seq, memory_order_relaxed);
+    atomic_store_explicit(&e->cb_seq, seq + 1u, memory_order_release);
+    atomic_thread_fence(memory_order_seq_cst);
+
+#ifdef VF_HAVE_SSE
+    if (!e->ftz_set) {                       /* flush denormals: stable CPU load */
+        _mm_setcsr(_mm_getcsr() | 0x8040);   /* FTZ | DAZ */
+        e->ftz_set = 1;
+    }
+#endif
+
+    /* First callback: pre-fill the output FIFO with the minimum silence that
+     * keeps a constant block size B from ever starving: 480 - gcd(B, 480).
+     * (0 for B = 480, up to 479 otherwise.) If block sizes vary later, a starved
+     * callback outputs silence without consuming, which raises the buffer level
+     * permanently - a one-off glitch, then stable. */
+    if (!e->started) {
+        int prime = 0;
+        if (out) {
+            unsigned a = frames, b = VF_FRAME_SIZE;
+            while (b) { unsigned t = a % b; a = b; b = t; }
+            prime = a ? VF_FRAME_SIZE - (int)a : 0;
+            atomic_store_explicit(&e->prime_samples, prime, memory_order_relaxed);
+        }
+        e->out_head = 0;
+        e->out_count = prime;      /* out_fifo is zeroed at init */
+        e->started = 1;
+    }
+
+    /* diagnostics: callback block sizes (relaxed atomics, single writer) */
+    atomic_store_explicit(&e->blk_last, frames, memory_order_relaxed);
+    if (frames < atomic_load_explicit(&e->blk_min, memory_order_relaxed))
+        atomic_store_explicit(&e->blk_min, frames, memory_order_relaxed);
+    if (frames > atomic_load_explicit(&e->blk_max, memory_order_relaxed))
+        atomic_store_explicit(&e->blk_max, frames, memory_order_relaxed);
+
+    if (in) {
+        /* Slice oversized callbacks into <= 4 * VF_FRAME_SIZE (1920) chunks so out_fifo (4096)
+         * never overflows and underruns within the same callback. */
+        const unsigned max_chunk = 4u * VF_FRAME_SIZE;
+        unsigned done = 0;
+        while (done < frames) {
+            unsigned chunk = frames - done;
+            if (chunk > max_chunk) chunk = max_chunk;
+            engine_process_chunk(e, out ? out + done : NULL, in + done, chunk);
+            done += chunk;
+        }
+    } else if (out && frames > 0) {
+        memset(out, 0, (size_t)frames * sizeof *out);
+    }
+
+    if (out) {
+        /* FIFO fill left over = extra delay the re-chunking adds right now */
+        if (e->out_count < atomic_load_explicit(&e->fifo_min, memory_order_relaxed))
+            atomic_store_explicit(&e->fifo_min, e->out_count, memory_order_relaxed);
+        if (e->out_count > atomic_load_explicit(&e->fifo_max, memory_order_relaxed))
+            atomic_store_explicit(&e->fifo_max, e->out_count, memory_order_relaxed);
+    }
+
+    atomic_store_explicit(&e->cb_seq, seq + 2u, memory_order_release);
 }
 
 static void data_callback(ma_device *dev, void *output, const void *input, ma_uint32 frames)
@@ -157,6 +191,9 @@ void engine_init_offline(Engine *e, Pipeline *pipe)
 {
     memset(e, 0, sizeof *e);
     e->pipe = pipe;
+    atomic_init(&e->prime_samples, 0);
+    atomic_init(&e->running, 0);
+    atomic_init(&e->cb_seq, 0);
     atomic_init(&e->underruns, 0);
     atomic_init(&e->overruns, 0);
     atomic_init(&e->pre_tap_on, 0);
@@ -194,6 +231,7 @@ void engine_device_config(ma_device_config *cfg, ma_device_type type, const Engi
 
 int engine_init(Engine *e, ma_context *ctx, Pipeline *pipe, const EngineConfig *c)
 {
+    if (!e || !c) return -1;
     engine_init_offline(e, pipe);
     e->file_src = c->file_src;
     e->file_len = c->file_len;
@@ -211,7 +249,7 @@ int engine_init(Engine *e, ma_context *ctx, Pipeline *pipe, const EngineConfig *
     /* the mixer rate the device really runs at (WASAPI shared: GetMixFormat = first native
      * format). miniaudio asks Windows to convert, so internalSampleRate always reads 48000. */
     ma_device_info info;
-    const int wasapi = ctx && ctx->backend == ma_backend_wasapi;   /* elsewhere format 0 is not the mixer */
+    const int wasapi = e->dev.pContext && e->dev.pContext->backend == ma_backend_wasapi;   /* elsewhere format 0 is not the mixer */
     if (wasapi && type != ma_device_type_playback && ma_device_get_info(&e->dev, ma_device_type_capture, &info) == MA_SUCCESS &&
         info.nativeDataFormatCount > 0)
         e->cap_mix_rate = info.nativeDataFormats[0].sampleRate;
@@ -223,24 +261,47 @@ int engine_init(Engine *e, ma_context *ctx, Pipeline *pipe, const EngineConfig *
 
 int engine_add_tap(Engine *e, VfSink *sink)
 {
-    if (e->ntaps >= VF_MAX_TAPS) return -1;
+    if (!e || !sink || e->ntaps >= VF_MAX_TAPS) return -1;
     e->taps[e->ntaps++] = sink;
     return 0;
 }
 
 int engine_start(Engine *e)
 {
-    return ma_device_start(&e->dev) == MA_SUCCESS ? 0 : -1;
+    if (!e || !e->device_ready) return -1;
+    atomic_store(&e->running, 1);
+    if (ma_device_start(&e->dev) != MA_SUCCESS) {
+        atomic_store(&e->running, 0);
+        return -1;
+    }
+    return 0;
 }
 
 void engine_stop(Engine *e)
 {
+    if (!e) return;
     if (e->device_ready) ma_device_stop(&e->dev);
+    atomic_store(&e->running, 0);
+}
+
+void engine_quiesce(Engine *e)
+{
+    if (!e) return;
+    atomic_thread_fence(memory_order_seq_cst);
+    const unsigned s = atomic_load_explicit(&e->cb_seq, memory_order_acquire);
+    if ((s & 1u) == 0u) return;
+    for (int i = 0; i < 200; i++) {
+        vf_sleep_ms(1);
+        const unsigned cur = atomic_load_explicit(&e->cb_seq, memory_order_acquire);
+        if ((cur & 1u) == 0u || cur != s) return;
+    }
 }
 
 void engine_uninit(Engine *e)
 {
+    if (!e) return;
     if (e->device_ready) { ma_device_uninit(&e->dev); e->device_ready = 0; }
+    atomic_store(&e->running, 0);
 }
 
 /* Estimate of the delay the engine and the device buffers add (UI thread; the
@@ -284,15 +345,13 @@ void engine_latency(const Engine *e, EngineLatency *out)
     out->fifo_min = atomic_load_explicit(&e->fifo_min, memory_order_relaxed);
     out->fifo_max = atomic_load_explicit(&e->fifo_max, memory_order_relaxed);
     if (out->fifo_min == INT_MAX) out->fifo_min = 0;
-    out->prime = e->prime_samples;
+    out->prime = atomic_load_explicit(&e->prime_samples, memory_order_relaxed);
     out->cap_mix_rate = has_cap ? e->cap_mix_rate : 0;
     out->play_mix_rate = has_play ? e->play_mix_rate : 0;
 
     if (out->cap_rate) out->capture_ms = 1000.0 * out->cap_period / out->cap_rate;
-    if (out->play_rate) {
-        out->playback_ms = 1000.0 * out->play_buffer / out->play_rate;
-        out->interm_ms = 1000.0 * out->play_interm / out->play_rate;
-    }
+    if (out->play_rate) out->playback_ms = 1000.0 * out->play_buffer / out->play_rate;
+    if (has_play) out->interm_ms = 1000.0 * out->play_interm / VF_SAMPLE_RATE;
     /* before the first callbacks the FIFO stats are empty: fall back to the pre-fill */
     const int fifo = out->blk_max ? out->fifo_max : out->prime;
     out->fifo_ms = has_play ? 1000.0 * fifo / VF_SAMPLE_RATE : 0.0;

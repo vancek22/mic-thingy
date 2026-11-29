@@ -202,11 +202,19 @@ int vf_tray_start(void)
 {
     if (g_thread) return 0;
     g_ready = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!g_ready) return -1;
     g_thread = CreateThread(NULL, 0, tray_thread, NULL, 0, &g_thread_id);
-    if (!g_thread) return -1;
+    if (!g_thread) { CloseHandle(g_ready); g_ready = NULL; return -1; }
     WaitForSingleObject(g_ready, 5000);
     CloseHandle(g_ready);
-    return g_hwnd ? 0 : -1;
+    g_ready = NULL;
+    if (!g_hwnd) {
+        WaitForSingleObject(g_thread, 1000);
+        CloseHandle(g_thread);
+        g_thread = NULL;
+        return -1;
+    }
+    return 0;
 }
 
 void vf_tray_stop(void)
@@ -246,8 +254,8 @@ int vf_single_instance(void)
 {
     char dir[VF_PATH_MAX], path[VF_PATH_MAX + 32];
     if (vf_config_dir(dir, sizeof dir)) return 1;
-    snprintf(path, sizeof path, "%s/mic-thingy.lock", dir);
-    int fd = open(path, O_RDWR | O_CREAT, 0644);
+    if ((size_t)snprintf(path, sizeof path, "%s/mic-thingy.lock", dir) >= sizeof path) return 1;
+    int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
     if (fd < 0) return 1;
     if (flock(fd, LOCK_EX | LOCK_NB) != 0) { close(fd); return 0; }
     return 1;                                   /* fd intentionally kept open: lock lives with the process */

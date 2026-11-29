@@ -28,8 +28,8 @@ static int dr_init(Fx *fx, int sr)
     s->depth_db = k_params[DEREV_DEPTH_DB].def;
     s->reach_db = k_params[DEREV_REACH_DB].def;
     s->k_e = vf_coef_ms(3.0f, s->sr);
-    s->k_atk = vf_coef_ms(2.0f, s->sr);      /* gain falls quickly ... */
-    s->k_rel = vf_coef_ms(40.0f, s->sr);     /* ... and recovers at speech onsets within a few ms */
+    s->k_atk = vf_coef_ms(2.0f, s->sr);      /* recovers quickly at speech onsets ... */
+    s->k_rel = vf_coef_ms(40.0f, s->sr);     /* ... and closes smoothly into reverb tails */
     s->decay_per_sample = 10.0f / s->sr;
     s->peak_db = -60.0f;
     s->gain = 1.0f;
@@ -54,7 +54,7 @@ static void dr_process(Fx *fx, float *buf, int n, FxFrameCtx *ctx)
             if (red > s->depth_db) red = s->depth_db;
         }
         const float target = vf_db_to_lin(-red);
-        const float k = target < s->gain ? s->k_atk : s->k_rel;
+        const float k = target > s->gain ? s->k_atk : s->k_rel;
         s->gain = target + k * (s->gain - target);
         buf[i] = x * s->gain;
     }
@@ -62,6 +62,7 @@ static void dr_process(Fx *fx, float *buf, int n, FxFrameCtx *ctx)
 
 static void dr_set_param(Fx *fx, int id, float v)
 {
+    if (id < 0 || id >= (int)(sizeof k_params / sizeof k_params[0])) return;
     DrState *s = (DrState *)fx->state;
     v = vf_clampf(v, k_params[id].min, k_params[id].max);
     if (id == DEREV_STRENGTH) s->strength = v;

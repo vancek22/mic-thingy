@@ -21,7 +21,7 @@ int vf_ab_record(VfAbTest *a, Engine *e, int seconds)
     vf_ab_stop(a);
     if (seconds < 1) seconds = 1;
     if (seconds > 30) seconds = 30;
-    if (a->cap_ready) { atomic_store(&e->capture, NULL); vf_sleep_ms(30); vf_capture_free(&a->cap); a->cap_ready = 0; }
+    if (a->cap_ready) { atomic_store(&e->capture, NULL); engine_quiesce(e); vf_capture_free(&a->cap); a->cap_ready = 0; }
     if (vf_capture_init(&a->cap, (long)seconds * VF_SAMPLE_RATE) != 0) return -1;
     a->cap_ready = 1;
     a->len = 0;
@@ -41,8 +41,7 @@ static double rms(const float *x, long n)
 VfAbState vf_ab_update(VfAbTest *a, Engine *e)
 {
     if (atomic_load(&a->state) == VF_AB_RECORDING && !atomic_load(&a->cap.active)) {
-        if (e) atomic_store(&e->capture, NULL);
-        vf_sleep_ms(30);                                   /* a callback may still hold the old pointer */
+        if (e) { atomic_store(&e->capture, NULL); engine_quiesce(e); }
         a->len = atomic_load(&a->cap.pos);
         if (a->len < VF_FRAME_SIZE) { atomic_store(&a->state, VF_AB_IDLE); return VF_AB_IDLE; }
         const double rr = rms(a->cap.raw, a->len), rp = rms(a->cap.proc, a->len);
@@ -54,6 +53,8 @@ VfAbState vf_ab_update(VfAbTest *a, Engine *e)
     if (atomic_load(&a->state) == VF_AB_PLAYING && atomic_load(&a->ppos) >= a->len && a->which != VF_AB_ALTERNATE) {
         /* single pass finished: the callback sets READY itself */
     }
+    if (a->dev_ready && atomic_load(&a->state) == VF_AB_READY)
+        vf_ab_stop(a);
     return (VfAbState)atomic_load(&a->state);
 }
 
@@ -64,7 +65,7 @@ long vf_ab_render(const VfAbTest *a, long pos, float *out, long n)
     long got = 0;
     for (long i = 0; i < n; i++) {
         const long p = pos + i;
-        if (p >= a->len) { out[i] = 0.0f; continue; }
+        if (p < 0 || p >= a->len) { out[i] = 0.0f; continue; }
         int use_proc = which == VF_AB_FILTERED;
         if (which == VF_AB_ALTERNATE) use_proc = (p / ((long)VF_AB_SEGMENT_S * VF_SAMPLE_RATE)) & 1;   /* raw first */
         out[i] = use_proc ? a->cap.proc[p] * g : a->cap.raw[p];
@@ -80,7 +81,8 @@ static void play_cb(ma_device *dev, void *output, const void *input, ma_uint32 f
     float *out = (float *)output;
     const long pos = atomic_load_explicit(&a->ppos, memory_order_relaxed);
     const long got = vf_ab_render(a, pos, out, (long)frames);
-    atomic_store_explicit(&a->ppos, pos + (long)frames, memory_order_relaxed);
+    if (pos < a->len)
+        atomic_store_explicit(&a->ppos, pos + (long)frames, memory_order_relaxed);
     if (got < (long)frames) atomic_store(&a->state, VF_AB_READY);     /* reached the end */
 }
 
@@ -113,8 +115,8 @@ void vf_ab_stop(VfAbTest *a)
 void vf_ab_free(VfAbTest *a, Engine *e)
 {
     vf_ab_stop(a);
-    if (e) atomic_store(&e->capture, NULL);
-    if (a->cap_ready) { vf_sleep_ms(30); vf_capture_free(&a->cap); a->cap_ready = 0; }
+    if (e) { atomic_store(&e->capture, NULL); engine_quiesce(e); }
+    if (a->cap_ready) { vf_capture_free(&a->cap); a->cap_ready = 0; }
     atomic_store(&a->state, VF_AB_IDLE);
     a->len = 0;
 }

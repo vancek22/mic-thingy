@@ -41,11 +41,11 @@ static int vo_init(Fx *fx, int sr)
 
 static inline float tap(const VoState *s, float delay)
 {
-    const float pos = (float)s->wp - delay;
-    const float fl = floorf(pos);
-    const float fr = pos - fl;
-    const unsigned i0 = (unsigned)(int)fl & MASK, i1 = (i0 + 1) & MASK;
-    return s->ring[i0] + (s->ring[i1] - s->ring[i0]) * fr;
+    const int d = (int)floorf(delay);
+    const float fr = delay - (float)d;
+    const unsigned i1 = (s->wp - (unsigned)d) & MASK;
+    const unsigned i0 = (i1 - 1u) & MASK;
+    return s->ring[i1] + (s->ring[i0] - s->ring[i1]) * fr;
 }
 
 static void vo_process(Fx *fx, float *buf, int n, FxFrameCtx *ctx)
@@ -78,6 +78,7 @@ static void vo_process(Fx *fx, float *buf, int n, FxFrameCtx *ctx)
 
 static void vo_set_param(Fx *fx, int id, float v)
 {
+    if (id < 0 || id >= (int)(sizeof k_params / sizeof k_params[0])) return;
     VoState *s = (VoState *)fx->state;
     v = vf_clampf(v, k_params[id].min, k_params[id].max);
     if (id == VOICE_PITCH) {
@@ -89,6 +90,18 @@ static void vo_set_param(Fx *fx, int id, float v)
     atomic_store_explicit(&fx->latency, s->semitones != 0.0f ? VOICE_PITCH_DELAY : 0, memory_order_relaxed);
 }
 
+static void vo_reset(Fx *fx)
+{
+    VoState *s = (VoState *)fx->state;
+    if (!s) return;
+    memset(s->ring, 0, sizeof s->ring);
+    s->wp = 0;
+    s->phase = 0.0f;
+    s->carrier = 0.0f;
+    s->hp.z1 = s->hp.z2 = 0.0f;
+    s->lp.z1 = s->lp.z2 = 0.0f;
+}
+
 static void vo_destroy(Fx *fx) { free(fx->state); fx->state = NULL; }
 
 void fx_voice_make(Fx *fx)
@@ -98,6 +111,7 @@ void fx_voice_make(Fx *fx)
     fx->init = vo_init;
     fx->process = vo_process;
     fx->set_param = vo_set_param;
+    fx->reset = vo_reset;
     fx->destroy = vo_destroy;
     fx->params = k_params;
     fx->n_params = (int)(sizeof k_params / sizeof k_params[0]);

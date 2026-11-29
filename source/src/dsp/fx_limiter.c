@@ -1,5 +1,6 @@
 #include "dsp/fx_limiter.h"
 
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #include "dsp/dsp_util.h"
@@ -53,7 +54,7 @@ static void lim_process(Fx *fx, float *buf, int n, FxFrameCtx *ctx)
     float gmin = 1.0f;                            /* deepest gain reduction of this frame (meter) */
     for (int i = 0; i < n; i++, idx++) {
         const unsigned w = idx & MASK;
-        const float x = buf[i];
+        const float x = isfinite(buf[i]) ? buf[i] : 0.0f;
         const float a = fabsf(x);
         s->dly[w] = x;
         const float t = a > c ? c / a : 1.0f;
@@ -73,15 +74,24 @@ static void lim_process(Fx *fx, float *buf, int n, FxFrameCtx *ctx)
         if (s->env < gmin) gmin = s->env;
 
         float y = s->dly[(idx - (unsigned)s->d) & MASK] * s->env;
-        if (y > c) y = c; else if (y < -c) y = -c;   /* float round-off safety */
+        if (!isfinite(y)) y = 0.0f;
+        else if (y > c) y = c; else if (y < -c) y = -c;   /* float round-off safety */
         buf[i] = y;
     }
     s->idx = idx;
     if (gmin < ctx->limiter_gain) ctx->limiter_gain = gmin;
 }
 
+static void lim_reset_ring(LimState *s)
+{
+    for (int i = 0; i < RING; i++) { s->tgt[i] = 1.0f; s->mn[i] = 1.0f; s->dly[i] = 0.0f; }
+    s->head = s->tail = 0;
+    s->sum = s->d;
+}
+
 static void lim_set_param(Fx *fx, int id, float v)
 {
+    if (id < 0 || id >= (int)(sizeof k_params / sizeof k_params[0])) return;
     LimState *s = (LimState *)fx->state;
     v = vf_clampf(v, k_params[id].min, k_params[id].max);
     if (id == LIM_CEILING_DB) s->ceiling_lin = vf_db_to_lin(v);
@@ -90,11 +100,18 @@ static void lim_set_param(Fx *fx, int id, float v)
         /* new window length: restart the (tiny) history so the sums stay consistent */
         const int d = (int)(v * 0.001f * s->sr + 0.5f);
         s->d = d > LIMITER_LOOKAHEAD ? LIMITER_LOOKAHEAD : d;
-        for (int i = 0; i < RING; i++) { s->tgt[i] = 1.0f; s->mn[i] = 1.0f; s->dly[i] = 0.0f; }
-        s->head = s->tail = 0;
-        s->sum = s->d;
+        lim_reset_ring(s);
         atomic_store_explicit(&fx->latency, s->d, memory_order_relaxed);
     }
+}
+
+static void lim_reset(Fx *fx)
+{
+    LimState *s = (LimState *)fx->state;
+    if (!s) return;
+    lim_reset_ring(s);
+    s->env = 1.0f;
+    s->idx = 0;
 }
 
 static void lim_destroy(Fx *fx) { free(fx->state); fx->state = NULL; }
@@ -106,6 +123,7 @@ void fx_limiter_make(Fx *fx)
     fx->init = lim_init;
     fx->process = lim_process;
     fx->set_param = lim_set_param;
+    fx->reset = lim_reset;
     fx->destroy = lim_destroy;
     fx->params = k_params;
     fx->n_params = (int)(sizeof k_params / sizeof k_params[0]);

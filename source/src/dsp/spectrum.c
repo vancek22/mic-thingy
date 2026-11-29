@@ -26,6 +26,7 @@ void vf_spec_init(VfSpectrum *s)
 
 void vf_spec_push(VfSpectrum *s, const float *in, const float *out, int n)
 {
+    if (!s || !in || !out || n <= 0) return;
     if (n > N) { in += n - N; out += n - N; n = N; }
     memmove(s->in_hist, s->in_hist + n, (size_t)(N - n) * sizeof(float));
     memmove(s->out_hist, s->out_hist + n, (size_t)(N - n) * sizeof(float));

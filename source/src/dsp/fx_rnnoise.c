@@ -28,6 +28,7 @@ typedef struct {
     float dry[RNNOISE_DELAY_SAMPLES];   /* delay line for the dry path (ring, max delay) */
     int   dry_pos;
     int   dry_delay;                    /* current delay: matches RNNoise's output delay */
+    int   lookahead;
     float wet;
 
     /* low-latency mode */
@@ -57,9 +58,22 @@ static int rn_init(Fx *fx, int sample_rate)
     s->hr_old[VF_MP_TAPS - 1] = s->hr_cur[VF_MP_TAPS - 1] = 1.0f;   /* identity until the first frame designs a filter */
     (void)vf_simd_avx2();
     s->wet = k_params[RNNOISE_PARAM_WET].def;
+    s->lookahead = 1;                   /* rnnoise_create(NULL) starts with look-ahead enabled */
     s->dry_delay = RNNOISE_DELAY_SAMPLES;
     fx->state = s;
     return 0;
+}
+
+static void rn_reset_state(RnState *s)
+{
+    rnnoise_init(s->st, NULL);
+    rnnoise_set_lookahead(s->st, s->lookahead);
+    memset(s->dry, 0, sizeof s->dry);
+    s->dry_pos = 0;
+    memset(s->hist, 0, sizeof s->hist);
+    memset(s->hr_old, 0, sizeof s->hr_old);
+    memset(s->hr_cur, 0, sizeof s->hr_cur);
+    s->hr_old[VF_MP_TAPS - 1] = s->hr_cur[VF_MP_TAPS - 1] = 1.0f;
 }
 
 /* Low-latency path: RNNoise only analyses the frame; its gains become a minimum-phase FIR
@@ -117,17 +131,32 @@ static void rn_process(Fx *fx, float *buf, int n, FxFrameCtx *ctx)
 
 static void rn_set_param(Fx *fx, int id, float v)
 {
+    if (id < 0 || id >= (int)(sizeof k_params / sizeof k_params[0])) return;
     RnState *s = (RnState *)fx->state;
     if (id == RNNOISE_PARAM_WET) s->wet = vf_clampf(v, 0.0f, 1.0f);
     if (id == RNNOISE_PARAM_LOOKAHEAD) {
         const int on = v >= 0.5f;
-        rnnoise_set_lookahead(s->st, on);
-        s->dry_delay = on ? RNNOISE_DELAY_SAMPLES : RNNOISE_DELAY_NO_LOOKAHEAD;
-        atomic_store_explicit(&fx->latency, s->dry_delay, memory_order_relaxed);
+        if (on != s->lookahead) {
+            s->lookahead = on;
+            s->dry_delay = on ? RNNOISE_DELAY_SAMPLES : RNNOISE_DELAY_NO_LOOKAHEAD;
+            rn_reset_state(s);
+        }
     }
-    if (id == RNNOISE_PARAM_LOWLAT) s->lowlat = v >= 0.5f;
+    if (id == RNNOISE_PARAM_LOWLAT) {
+        const int on = v >= 0.5f;
+        if (on != s->lowlat) {
+            s->lowlat = on;
+            rn_reset_state(s);
+        }
+    }
     if (id == RNNOISE_PARAM_LOOKAHEAD || id == RNNOISE_PARAM_LOWLAT)
         atomic_store_explicit(&fx->latency, s->lowlat ? RNNOISE_LL_DELAY : s->dry_delay, memory_order_relaxed);
+}
+
+static void rn_reset(Fx *fx)
+{
+    RnState *s = (RnState *)fx->state;
+    if (s) rn_reset_state(s);
 }
 
 static void rn_destroy(Fx *fx)
@@ -147,6 +176,7 @@ void fx_rnnoise_make(Fx *fx)
     fx->init = rn_init;
     fx->process = rn_process;
     fx->set_param = rn_set_param;
+    fx->reset = rn_reset;
     fx->destroy = rn_destroy;
     fx->params = k_params;
     fx->n_params = (int)(sizeof k_params / sizeof k_params[0]);

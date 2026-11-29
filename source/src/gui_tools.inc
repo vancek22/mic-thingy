@@ -56,10 +56,10 @@ typedef struct Ui {
     char proc_name[VF_APP_NAME];            /* program currently picked (by name: the process list changes) */
     int board_edit_on;
     char procs[256][VF_APP_NAME];
-    int n_procs, proc_sel, preset_sel;
+    int n_procs, proc_sel, preset_sel, app_scroll;
     int app_active_rule;                    /* rule currently applied, -1 none */
     char app_prev_preset[64];
-    int prev_sel_in;
+    char prev_mic_name[256];
     int sys_running;
     double sys_retry;
     int idle_noted;
@@ -278,8 +278,10 @@ static void draw_tool(int k, Rectangle box, VfSession *s, VfSettings *st, int se
     int sys = st->sys_enabled;
     if (check_row(box, &py, tr(S_SYS_AUDIO), &sys, 1)) st->sys_enabled = sys;
     float sg = st->sys_gain_db, sd = st->sys_duck_db;
+    if (!st->sys_enabled) GuiDisable();
     if (slider_row(box, &py, tr(S_SYS_GAIN), &sg, -40.0f, 6.0f, "%.0f dB", st->sys_enabled)) st->sys_gain_db = sg;
     if (slider_row(box, &py, tr(S_SYS_DUCK), &sd, -30.0f, 0.0f, "%.0f dB", st->sys_enabled)) st->sys_duck_db = sd;
+    if (!st->sys_enabled) GuiEnable();
     text(F.ui, tr(S_SYS_WARN), box.x + 14, py - 4, C_AMBER);
 #else
     text(F.ui, tr(S_SYS_NA), box.x + 14, py, C_DISABLED);
@@ -382,11 +384,11 @@ static void draw_tool(int k, Rectangle box, VfSession *s, VfSettings *st, int se
     }
     if (k == VF_TOOL_BOARD) {
     panel(box, tr(S_PN_BOARD), -1);
-    py = box.y + 36;
+    py = box.y + 34;
     const Vector2 mouse = GetMousePosition();
     for (int i = 0; i < VF_BOARD_SLOTS; i++) {
         const int col = i / 4, row = i % 4;
-        Rectangle b = { box.x + 12 + col * 136, py + row * 32, 108, 26 };
+        Rectangle b = { box.x + 12 + col * 136, py + row * 37, 108, 23 };
         VfClip *c = &s->board.clip[i];
         const int has = c->pcm != NULL, playing = vf_board_playing(&s->board, i);
         snprintf(t, sizeof t, "%d %s", i + 1, has ? c->name : tr(S_BOARD_EMPTY));
@@ -395,7 +397,7 @@ static void draw_tool(int k, Rectangle box, VfSession *s, VfSettings *st, int se
             if (playing) vf_board_stop(&s->board, i); else vf_board_play(&s->board, i);
         }
         if (!has) GuiEnable();
-        if (has && GuiButton((Rectangle){ b.x + 110, b.y, 18, 26 }, "x")) { vf_board_clear(&s->board, i); st->board_path[i][0] = '\0'; }
+        if (has && GuiButton((Rectangle){ b.x + 110, b.y, 18, 23 }, "x")) { vf_board_clear(&s->board, i); st->board_path[i][0] = '\0'; }
         if (U.mouse_in_view && CheckCollisionPointRec(mouse, b) && IsMouseButtonPressed(MOUSE_BUTTON_RIGHT) && has) {   /* assign a hotkey */
             U.hk_capture = 3 + i;
             U.hk_wait_release = 1;
@@ -404,10 +406,10 @@ static void draw_tool(int k, Rectangle box, VfSession *s, VfSettings *st, int se
         if (U.hk[3 + i].n > 0) {
             char hk[48];
             vf_hotkey_format(&U.hk[3 + i], hk, sizeof hk);
-            text(F.lcd, hk, b.x + 2, b.y + 27, C_DISABLED);
+            DrawTextEx(F.lcd, hk, (Vector2){ b.x + 2, b.y + 24 }, 12, 0, C_DISABLED);
         }
     }
-    py += 4 * 32 + 6;
+    py += 4 * 37 + 2;
     float bg = st->board_gain_db;
     if (slider_row(box, &py, tr(S_BOARD_GAIN), &bg, -30.0f, 12.0f, "%.0f dB", 1)) st->board_gain_db = bg;
     if (GuiTextBox((Rectangle){ box.x + 12, py, box.width - 24 - 96, 26 }, U.board_edit, (int)sizeof U.board_edit - 1, U.board_edit_on)) U.board_edit_on = !U.board_edit_on;
@@ -421,7 +423,7 @@ static void draw_tool(int k, Rectangle box, VfSession *s, VfSettings *st, int se
             else note_set(r == -2 ? "%s" : r == -3 ? "%s" : tr(S_BOARD_FAIL_FMT), r == -2 ? tr(S_BOARD_LONG) : r == -3 ? tr(S_BOARD_MEM) : U.board_edit);
         }
     }
-    text(F.ui, tr(S_BOARD_HINT), box.x + 12, py + 30, C_DISABLED);
+    text(F.ui, tr(S_BOARD_HINT), box.x + 12, py + 29, C_DISABLED);
 
     }
     if (k == VF_TOOL_QUALITY) {
@@ -558,18 +560,42 @@ static void draw_settings(Rectangle area, VfSession *s, VfSettings *st, VfPreset
     box = (Rectangle){ area.x, area.y + (ph + 6), pw, ph };
     panel(box, tr(S_PN_APPS), st->apps_enabled ? 2 : -1);
     py = box.y + 36;
-    for (int i = 0; i < st->n_apps; i++) {
-        snprintf(t, sizeof t, "%s  >  %s", st->apps[i].exe, st->apps[i].preset);
-        text(F.lcd, t, box.x + 14, py + 4, i == U.app_active_rule ? C_NEON : C_TEXT);
-        if (GuiButton((Rectangle){ box.x + box.width - 38, py, 24, 22 }, "x")) {
-            for (int k = i; k + 1 < st->n_apps; k++) st->apps[k] = st->apps[k + 1];
-            st->n_apps--;
-            U.app_active_rule = -1;
-            break;
+    {
+        const int max_vis = 4, has_scroll = st->n_apps > max_vis;
+        const int max_off = has_scroll ? st->n_apps - max_vis : 0;
+        if (U.app_scroll > max_off) U.app_scroll = max_off;
+        if (U.app_scroll < 0) U.app_scroll = 0;
+        if (has_scroll && !GuiIsLocked() && CheckCollisionPointRec(GetMousePosition(), (Rectangle){ box.x + 10, box.y + 34, box.width - 20, 106 })) {
+            const float w = GetMouseWheelMove();
+            if (w != 0) {
+                U.app_scroll -= (int)w;
+                if (U.app_scroll > max_off) U.app_scroll = max_off;
+                if (U.app_scroll < 0) U.app_scroll = 0;
+            }
         }
-        py += 26;
+        const float text_maxw = box.width - (has_scroll ? 78 : 58);
+        const float del_x = box.x + box.width - (has_scroll ? 58 : 38);
+        for (int i = U.app_scroll; i < st->n_apps && i < U.app_scroll + max_vis; i++) {
+            snprintf(t, sizeof t, "%s  >  %s", st->apps[i].exe, st->apps[i].preset);
+            text_fit_head(F.lcd, t, box.x + 14, py + 4, 14, text_maxw, i == U.app_active_rule ? C_NEON : C_TEXT);
+            if (GuiButton((Rectangle){ del_x, py, 24, 22 }, "x")) {
+                for (int k = i; k + 1 < st->n_apps; k++) st->apps[k] = st->apps[k + 1];
+                st->n_apps--;
+                U.app_active_rule = -1;
+                break;
+            }
+            py += 26;
+        }
+        if (has_scroll) {
+            if (U.app_scroll == 0) GuiDisable();
+            if (GuiButton((Rectangle){ box.x + box.width - 30, box.y + 36, 18, 24 }, "^") && U.app_scroll > 0) U.app_scroll--;
+            GuiEnable();
+            if (U.app_scroll >= max_off) GuiDisable();
+            if (GuiButton((Rectangle){ box.x + box.width - 30, box.y + 112, 18, 24 }, "v") && U.app_scroll < max_off) U.app_scroll++;
+            GuiEnable();
+        }
     }
-    if (st->n_apps == 0) { text(F.ui, tr(S_APPS_NONE), box.x + 14, py, C_DISABLED); py += 26; }
+    if (st->n_apps == 0) text(F.ui, tr(S_APPS_NONE), box.x + 14, py, C_DISABLED);
     py = box.y + ph - 98;
     /* program picker: search box, then < name > over the matching running programs (sorted) */
     static int hits[256];
@@ -601,10 +627,15 @@ static void draw_settings(Rectangle area, VfSession *s, VfSettings *st, VfPreset
         text(F.lcd, vf_preset_display_name(&presets[U.preset_sel]), box.x + 46, py + 5, C_NEON);
     }
     py += 32;
-    if (GuiButton((Rectangle){ box.x + 14, py, box.width - 28, 26 }, tr(S_APPS_ADD)) && U.n_procs > 0 && n_presets > 0 && st->n_apps < VF_MAX_APP_RULES) {
-        VfAppRule *r = &st->apps[st->n_apps++];
-        snprintf(r->exe, sizeof r->exe, "%s", U.procs[U.proc_sel]);
-        snprintf(r->preset, sizeof r->preset, "%s", presets[U.preset_sel].name);
+    {
+        const int can_add = nh > 0 && n_presets > 0 && st->n_apps < VF_MAX_APP_RULES;
+        if (!can_add) GuiDisable();
+        if (GuiButton((Rectangle){ box.x + 14, py, box.width - 28, 26 }, tr(S_APPS_ADD)) && can_add) {
+            VfAppRule *r = &st->apps[st->n_apps++];
+            snprintf(r->exe, sizeof r->exe, "%s", U.procs[U.proc_sel]);
+            snprintf(r->preset, sizeof r->preset, "%s", presets[U.preset_sel].name);
+        }
+        if (!can_add) GuiEnable();
     }
 
     /* --- 5: share presets --- */
@@ -622,14 +653,17 @@ static void draw_settings(Rectangle area, VfSession *s, VfSettings *st, VfPreset
     }
     py += 36;
     if (GuiButton((Rectangle){ box.x + 14, py, box.width - 28, 28 }, tr(S_EXPORT_FILE))) {
-        char dir[VF_PATH_MAX - 128], safe[64], path[VF_PATH_MAX];
-        vf_documents_dir(dir, sizeof dir);
-        if (vf_preset_sanitize(st->preset, safe, sizeof safe) != 0) snprintf(safe, sizeof safe, "preset");
-        snprintf(path, sizeof path, "%s/%s.ini", dir, safe);
-        FILE *f = vf_fopen(path, "wb");
-        if (f && vf_preset_export_text(&s->pipe, st->preset, buf, sizeof buf) > 0) { fputs(buf, f); note_set(tr(S_N_EXPORTED_FMT), path); }
-        else note_set("%s", tr(S_N_REC_FAIL));
-        if (f) fclose(f);
+        char dir[VF_PATH_MAX - 128] = "", safe[64], path[VF_PATH_MAX];
+        if (vf_documents_dir(dir, sizeof dir) == 0 && dir[0]) {
+            if (vf_preset_sanitize(st->preset, safe, sizeof safe) != 0) snprintf(safe, sizeof safe, "preset");
+            snprintf(path, sizeof path, "%s/%s.ini", dir, safe);
+            FILE *f = vf_fopen(path, "wb");
+            if (f && vf_preset_export_text(&s->pipe, st->preset, buf, sizeof buf) > 0) { fputs(buf, f); note_set(tr(S_N_EXPORTED_FMT), path); }
+            else note_set("%s", tr(S_N_REC_FAIL));
+            if (f) fclose(f);
+        } else {
+            note_set("%s", tr(S_N_REC_FAIL));
+        }
     }
     py += 40;
     text(F.ui, tr(S_IMPORT_DROP), box.x + 14, py, C_DISABLED);
@@ -638,8 +672,8 @@ static void draw_settings(Rectangle area, VfSession *s, VfSettings *st, VfPreset
     box = (Rectangle){ area.x + 2 * (pw + 6), area.y + (ph + 6), pw, ph };
     panel(box, "mic thingy", -1);
     py = box.y + 40;
-    char cfg[VF_PATH_MAX - 64];
-    vf_config_dir(cfg, sizeof cfg);
+    char cfg[VF_PATH_MAX - 64] = "";
+    if (vf_config_dir(cfg, sizeof cfg) != 0) cfg[0] = '\0';
     text(F.ui, "MIT license - open source", box.x + 14, py, C_TEXT);
     py += 26;
     text(F.ui, "RNNoise (BSD-3), miniaudio, raylib, raygui", box.x + 14, py, C_TEXT_DIM);
@@ -661,8 +695,8 @@ static void draw_settings(Rectangle area, VfSession *s, VfSettings *st, VfPreset
         else if (us == VF_UPD_NO_RELEASE) snprintf(ut, sizeof ut, "%s", tr(S_UPD_NONE));
         else if (us == VF_UPD_ERROR) { snprintf(ut, sizeof ut, "%s", tr(S_UPD_ERROR)); uc = C_RED; }
         else if (us == VF_UPD_DOWNLOADING) {
-            const long tot = atomic_load(&g_upd.total), got = atomic_load(&g_upd.got);
-            if (tot > 0) snprintf(ut, sizeof ut, tr(S_UPD_DOWNLOADING_FMT), g_upd.tag, (int)(100 * got / tot));
+            const long long tot = (long long)atomic_load(&g_upd.total), got = (long long)atomic_load(&g_upd.got);
+            if (tot > 0) snprintf(ut, sizeof ut, tr(S_UPD_DOWNLOADING_FMT), g_upd.tag, (int)(100LL * got / tot));
             else snprintf(ut, sizeof ut, "%s", tr(S_UPD_DOWNLOADING));
             uc = C_AMBER;
         }
@@ -721,16 +755,22 @@ typedef struct UiLink {
     int typing;
 } UiLink;
 
-static void apply_app_preset(UiLink *L, const char *name, const char *exe)
+static int apply_app_preset(VfSession *s, UiLink *L, const char *name, const char *exe)
 {
     for (int i = 0; i < L->n_presets; i++)
         if (!strcmp(L->presets[i].name, name)) {
             if (U.app_active_rule < 0) snprintf(U.app_prev_preset, sizeof U.app_prev_preset, "%s", g_st->preset);
-            *L->sel_preset = i;
-            *L->shown_preset = -1;                    /* forces the normal preset loader to apply it */
-            if (exe) note_set(tr(S_N_APP_FMT), exe, name);
-            return;
+            if (vf_preset_apply(&s->pipe, L->presets[i].name) == 0) {
+                snprintf(g_st->preset, sizeof g_st->preset, "%s", L->presets[i].name);
+                *L->sel_preset = i;
+                *L->shown_preset = i;
+                if (exe) note_set(tr(S_N_APP_FMT), exe, name);
+                return 0;
+            }
+            note_set("%s", tr(S_N_LOAD_FAILED));
+            return -1;
         }
+    return -1;
 }
 
 static void ui_tick(VfSession *s, double now, int running_window, UiLink *L)
@@ -808,7 +848,10 @@ static void ui_tick(VfSession *s, double now, int running_window, UiLink *L)
     /* A/B test and recorder housekeeping */
     vf_ab_update(&U.ab, s->running ? &s->eng : NULL);
     if (!s->running && U.ab.state == VF_AB_RECORDING) vf_ab_free(&U.ab, NULL);
-    if (vf_rec_active(&U.rec) && !s->running) { vf_rec_stop(&U.rec); note_set(tr(S_N_REC_SAVED_FMT), U.rec_path); }
+    if (vf_rec_active(&U.rec) && !s->running) {
+        if (vf_rec_stop(&U.rec) == 0) note_set(tr(S_N_REC_SAVED_FMT), U.rec_path);
+        else note_set("%s", tr(S_N_REC_FAIL));
+    }
     if (U.rec_was_active && !vf_rec_active(&U.rec) && U.rec.thread.started) {      /* hit the size limit or a disk error */
         const int ok = vf_rec_stop(&U.rec) == 0;
         if (ok) note_set(tr(S_N_REC_SAVED_FMT), U.rec_path); else note_set("%s", tr(S_N_REC_FAIL));
@@ -869,23 +912,25 @@ static void ui_tick(VfSession *s, double now, int running_window, UiLink *L)
         if (st->apps_enabled && st->n_apps > 0) {
             const int r = vf_appwatch_match(st->apps, st->n_apps, U.procs, U.n_procs);
             if (r != U.app_active_rule) {
-                if (r >= 0) { apply_app_preset(L, st->apps[r].preset, st->apps[r].exe); U.app_active_rule = r; }
+                if (r >= 0) { apply_app_preset(s, L, st->apps[r].preset, st->apps[r].exe); U.app_active_rule = r; }
                 else if (U.app_active_rule >= 0) {
                     U.app_active_rule = -1;
-                    apply_app_preset(L, U.app_prev_preset, NULL);
-                    note_set("%s", tr(S_N_APP_BACK));
+                    if (apply_app_preset(s, L, U.app_prev_preset, NULL) == 0) note_set("%s", tr(S_N_APP_BACK));
                 }
             }
         } else if (U.app_active_rule >= 0) U.app_active_rule = -1;
     }
 
     /* per-microphone settings: save the old microphone's profile, load the new one's */
-    if (L->sel_in && *L->sel_in != U.prev_sel_in) {
-        if (st->per_mic && U.prev_sel_in >= 0 && U.prev_sel_in < s->caps.count && *L->sel_in < s->caps.count && *L->sel_in >= 0) {
-            vf_profile_save(&s->pipe, s->caps.dev[U.prev_sel_in].name);
-            if (vf_profile_load(&s->pipe, s->caps.dev[*L->sel_in].name) == 0) note_set(tr(S_N_PROFILE_FMT), s->caps.dev[*L->sel_in].name);
+    if (L->sel_in && *L->sel_in >= 0 && *L->sel_in < s->caps.count) {
+        const char *cur_mic = s->caps.dev[*L->sel_in].name;
+        if (strcmp(cur_mic, U.prev_mic_name) != 0) {
+            if (st->per_mic && U.prev_mic_name[0] != '\0') {
+                vf_profile_save(&s->pipe, U.prev_mic_name);
+                if (vf_profile_load(&s->pipe, cur_mic) == 0) note_set(tr(S_N_PROFILE_FMT), cur_mic);
+            }
+            snprintf(U.prev_mic_name, sizeof U.prev_mic_name, "%s", cur_mic);
         }
-        U.prev_sel_in = *L->sel_in;
     }
 }
 

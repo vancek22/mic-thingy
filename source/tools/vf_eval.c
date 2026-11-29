@@ -33,7 +33,8 @@ static float *load(const char *p, long *n)
 static double *frame_energy(const float *x, long n, long *nf)
 {
     *nf = n / FR;
-    double *e = (double *)calloc((size_t)*nf + 1, sizeof *e);
+    double *e = (double *)calloc((size_t)(*nf > 0 ? *nf : 0) + 1, sizeof *e);
+    if (!e) { fprintf(stderr, "out of memory\n"); exit(1); }
     for (long f = 0; f < *nf; f++) {
         double s = 0;
         for (int i = 0; i < FR; i++) { double v = x[f * FR + i]; s += v * v; }
@@ -75,6 +76,7 @@ static int cmd_mix(int argc, char **argv)
     if (argc != 6) return 2;
     long nc, nn;
     float *c = load(argv[2], &nc), *nz = load(argv[3], &nn);
+    if (nc <= 0 || nn <= 0) { fprintf(stderr, "empty audio file\n"); free(c); free(nz); return 1; }
     double snr = atof(argv[4]);
     long nf;
     double *e = frame_energy(c, nc, &nf), mx = 0, ps = 0;
@@ -85,8 +87,10 @@ static int cmd_mix(int argc, char **argv)
     double pn = 0;
     for (long i = 0; i < nn; i++) pn += (double)nz[i] * nz[i];
     pn /= nn;
+    if (pn == 0.0) { fprintf(stderr, "noise file is silent\n"); free(e); free(c); free(nz); return 1; }
     double g = sqrt(ps / (pn * pow(10.0, snr / 10.0)));
     float *m = (float *)malloc((size_t)nc * sizeof *m);
+    if (!m) { fprintf(stderr, "out of memory\n"); free(e); free(c); free(nz); return 1; }
     float peak = 0;
     for (long i = 0; i < nc; i++) {
         m[i] = c[i] + (float)(g * nz[i % nn]);
@@ -279,7 +283,8 @@ static int cmd_match(int argc, char **argv)
     while (s0 < nx && fabsf(rec[s0]) < 1e-4f) s0++;
     s0 += SR / 2;                                 /* and let the stream settle */
     long win = 3 * SR;
-    if (s0 + win > nx) { printf("recording too short or silent\n"); return 1; }
+    if (s0 + win > nx) { printf("recording too short or silent\n"); free(ref); free(rec); return 1; }
+    if (nr < win) { printf("reference too short\n"); free(ref); free(rec); return 1; }
 
     long nfr, nfx;
     double *er = frame_energy(ref, nr, &nfr), *ex = frame_energy(rec + s0, win, &nfx);

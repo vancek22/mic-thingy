@@ -243,6 +243,7 @@ static void room_fx(float *x, long n, double wet, double rt60)
     if (wet <= 0) return;
     static const double cd[4] = { 0.0297, 0.0371, 0.0411, 0.0437 }, ap[2] = { 0.0050, 0.0017 };
     float *dry = (float *)malloc((size_t)n * sizeof(float)), *acc = (float *)calloc((size_t)n, sizeof(float));
+    if (!dry || !acc) { fprintf(stderr, "out of memory\n"); free(dry); free(acc); exit(1); }
     memcpy(dry, x, (size_t)n * sizeof(float));
     static const double et[5] = { 0.0031, 0.0077, 0.0129, 0.0187, 0.0253 }, eg[5] = { 0.5, 0.38, 0.3, 0.2, 0.15 };
     for (int k = 0; k < 5; k++) { const long d = (long)(et[k] * SR); for (long i = d; i < n; i++) acc[i] += (float)eg[k] * dry[i - d]; }
@@ -250,6 +251,7 @@ static void room_fx(float *x, long n, double wet, double rt60)
         const long d = (long)(cd[c] * SR);
         const double g = pow(10.0, -3.0 * cd[c] / rt60);
         float *buf = (float *)calloc((size_t)d, sizeof(float));
+        if (!buf) { fprintf(stderr, "out of memory\n"); free(dry); free(acc); exit(1); }
         double lp = 0;
         long p = 0;
         for (long i = 0; i < n; i++) {
@@ -264,6 +266,7 @@ static void room_fx(float *x, long n, double wet, double rt60)
     for (int a = 0; a < 2; a++) {
         const long d = (long)(ap[a] * SR);
         float *bx = (float *)calloc((size_t)d, sizeof(float)), *by = (float *)calloc((size_t)d, sizeof(float));
+        if (!bx || !by) { fprintf(stderr, "out of memory\n"); free(bx); free(by); free(dry); free(acc); exit(1); }
         long p = 0;
         for (long i = 0; i < n; i++) {
             const float in = acc[i], y = -0.6f * in + bx[p] + 0.6f * by[p];
@@ -299,10 +302,13 @@ static int cmd_gen(int argc, char **argv)
         else if (!out) out = argv[i]; else csv = argv[i];
     }
     if (!out || !csv) { fprintf(stderr, "usage: vf-synth gen [options] near.wav events.csv\n"); return 2; }
+    if (len <= 0.0 || density <= 0.0) { fprintf(stderr, "error: --len and --density must be > 0\n"); return 2; }
     g_rng ^= (unsigned long long)seed * 0x9E3779B97F4A7C15ULL;
     for (int i = 0; i < 8; i++) rnd();
     const long n = (long)(len * SR);
+    if (n <= 0) { fprintf(stderr, "error: --len too small\n"); return 2; }
     float *x = (float *)calloc((size_t)n, sizeof *x);
+    if (!x) { fprintf(stderr, "out of memory\n"); return 1; }
     double av0[256], av1[256];
     int nav = 0;
     if (avoid) {
@@ -317,7 +323,7 @@ static int cmd_gen(int argc, char **argv)
     for (int c = 0; c < 5; c++) if (lv[c] > -900) wsum += w[c];
     int cnt[5] = { 0 };
     double t = 0.8;
-    while (t < len - 3.5) {
+    while (wsum > 0.0 && t < len - 3.5) {
         const int ev_before = g_nev;
         double r = rnd() * wsum, acc = 0;
         int c = 0;
@@ -357,7 +363,7 @@ static int cmd_gen(int argc, char **argv)
     }
     room_fx(x, n, room, 0.25);
     FILE *f = fopen(csv, "w");
-    if (!f) return 1;
+    if (!f) { perror(csv); free(x); return 1; }
     for (int e = 0; e < g_nev; e++) fprintf(f, "%s,%.3f,%.3f\n", g_ev[e].cls, g_ev[e].t0, g_ev[e].t1);
     fclose(f);
     int rc = vf_wav_write(out, x, n, 1, SR);
@@ -373,14 +379,15 @@ static int cmd_voicemap(int argc, char **argv)
     float *x = vf_wav_read_mono(argv[0], SR, &n);
     if (!x) { fprintf(stderr, "cannot read %s\n", argv[0]); return 1; }
     const long nf = n / 480;
-    double *e = (double *)malloc((size_t)nf * sizeof *e), mx = 0;
+    double *e = (double *)malloc((size_t)(nf > 0 ? nf : 1) * sizeof *e), mx = 0;
+    if (!e) { fprintf(stderr, "out of memory\n"); free(x); return 1; }
     for (long f = 0; f < nf; f++) { double s = 0; for (int i = 0; i < 480; i++) s += (double)x[f * 480 + i] * x[f * 480 + i]; e[f] = s / 480; if (e[f] > mx) mx = e[f]; }
     FILE *o = fopen(argv[1], "w");
-    if (!o) return 1;
+    if (!o) { perror(argv[1]); free(x); free(e); return 1; }
     long start = -1, last = -1;
     int cnt = 0;
     for (long f = 0; f <= nf; f++) {
-        const int act = f < nf && 10 * log10(e[f] / mx + 1e-20) > -38.0;
+        const int act = f < nf && mx > 0.0 && 10 * log10(e[f] / mx + 1e-20) > -38.0;
         if (act) { if (start < 0) start = f; last = f; }
         else if (start >= 0 && f - last > 20) {           /* a pause of 200 ms ends the segment */
             if (last - start >= 15) { fprintf(o, "voice,%.3f,%.3f\n", start * 0.01, (last + 1) * 0.01); cnt++; }
@@ -410,7 +417,8 @@ static int cmd_echo(int argc, char **argv)
     long n;
     float *r = vf_wav_read_mono(ref, SR, &n);
     if (!r) { fprintf(stderr, "cannot read %s\n", ref); return 1; }
-    float *y = (float *)calloc((size_t)n, sizeof *y);
+    float *y = (float *)calloc((size_t)(n > 0 ? n : 1), sizeof *y);
+    if (!y) { fprintf(stderr, "out of memory\n"); free(r); return 1; }
     const double a = exp(-2 * PI * lp / SR), ah = exp(-2 * PI * 150.0 / SR);
     double lps = 0, hps = 0, prev = 0;
     for (long i = 0; i < n; i++) {
@@ -432,8 +440,11 @@ static int cmd_echo(int argc, char **argv)
 static int cmd_silence(int argc, char **argv)
 {
     if (argc < 2) { fprintf(stderr, "usage: vf-synth silence OUT SECONDS\n"); return 2; }
-    const long n = (long)(atof(argv[1]) * SR);
-    float *x = (float *)calloc((size_t)n, sizeof *x);
+    const double secs = atof(argv[1]);
+    if (secs < 0.0) { fprintf(stderr, "error: SECONDS must be >= 0\n"); return 2; }
+    const long n = (long)(secs * SR);
+    float *x = (float *)calloc((size_t)(n > 0 ? n : 1), sizeof *x);
+    if (!x) { fprintf(stderr, "out of memory\n"); return 1; }
     int rc = vf_wav_write(argv[0], x, n, 1, SR);
     free(x);
     return rc;
@@ -481,7 +492,9 @@ static int cmd_score(int argc, char **argv)
     float *in = vf_wav_read_mono(argv[1], SR, &ni), *out = vf_wav_read_mono(argv[2], SR, &no), *ref = argc > 3 ? vf_wav_read_mono(argv[3], SR, &nr) : NULL;
     if (!in || !out) { fprintf(stderr, "cannot read input/output\n"); return 1; }
     const long n = ni < no ? ni : no;
+    if (n <= 0) { fprintf(stderr, "empty audio\n"); free(in); free(out); free(ref); return 1; }
     char *mark = (char *)calloc((size_t)n, 1);
+    if (!mark) { fprintf(stderr, "out of memory\n"); free(in); free(out); free(ref); return 1; }
     Ev ev[MAX_EV];
     int nev = 0;
     FILE *f = fopen(argv[0], "r");
@@ -500,6 +513,7 @@ static int cmd_score(int argc, char **argv)
     }
     /* output frame levels outside events: the floor that an event has to rise above to be audible */
     double *fl = (double *)malloc((size_t)(n / 480 + 1) * sizeof *fl);
+    if (!fl) { fprintf(stderr, "out of memory\n"); free(mark); free(in); free(out); free(ref); return 1; }
     long nfl = 0;
     double ei = 0, eo = 0, sxy = 0, sxx = 0, syy = 0;
     for (long a = 0; a + 480 <= n; a += 480) {

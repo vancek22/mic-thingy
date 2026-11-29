@@ -6,7 +6,7 @@
 typedef struct VfIniEntry {
     char section[64];
     char key[64];
-    char value[256];
+    char value[600];
 } VfIniEntry;
 
 typedef struct VfIni {

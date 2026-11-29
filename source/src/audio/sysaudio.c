@@ -9,14 +9,15 @@ static void sys_cb(ma_device *dev, void *output, const void *input, ma_uint32 fr
 {
     (void)output;
     VfSysAudio *s = (VfSysAudio *)dev->pUserData;
-    if (input) {
-        vf_sink_write(&s->sink, (const float *)input, (int)frames);
-        vf_sink_write(&s->ref, (const float *)input, (int)frames);
+    if (s && input) {
+        if (s->sink_ready) vf_sink_write(&s->sink, (const float *)input, (int)frames);
+        if (s->ref_ready) vf_sink_write(&s->ref, (const float *)input, (int)frames);
     }
 }
 
 void vf_sys_init(VfSysAudio *s)
 {
+    if (!s) return;
     memset(s, 0, sizeof *s);
     atomic_init(&s->running, 0);
     s->ref_ready = vf_sink_init(&s->ref, 480) == 0;      /* allocated early: the echo canceller reads it from the start */
@@ -24,14 +25,18 @@ void vf_sys_init(VfSysAudio *s)
 
 int vf_sys_start(VfSysAudio *s, ma_context *ctx, const ma_device_id *playback_id)
 {
-    if (atomic_load(&s->running)) return 0;
+    if (!s) return -1;
+    if (atomic_load(&s->running)) {
+        if (ma_device_get_state(&s->dev) == ma_device_state_started) return 0;
+        vf_sys_stop(s);
+    }
     if (!ctx || ctx->backend != ma_backend_wasapi) return -1;       /* loopback exists on WASAPI only */
     if (!s->sink_ready) {
         if (vf_sink_init(&s->sink, SYS_SINK_TARGET) != 0) return -1;
         s->sink_ready = 1;
     }
     vf_sink_flush(&s->sink);
-    vf_sink_flush(&s->ref);
+    if (s->ref_ready) vf_sink_flush(&s->ref);
     ma_device_config cfg = ma_device_config_init(ma_device_type_loopback);
     cfg.sampleRate = VF_SAMPLE_RATE;
     cfg.capture.pDeviceID = playback_id;
@@ -47,13 +52,20 @@ int vf_sys_start(VfSysAudio *s, ma_context *ctx, const ma_device_id *playback_id
 
 void vf_sys_stop(VfSysAudio *s)
 {
-    if (!atomic_load(&s->running)) return;
+    if (!s || !atomic_load(&s->running)) return;
     atomic_store(&s->running, 0);
     ma_device_uninit(&s->dev);
 }
 
+int vf_sys_running(const VfSysAudio *s)
+{
+    if (!s || !atomic_load((atomic_int *)&s->running)) return 0;
+    return ma_device_get_state(&s->dev) == ma_device_state_started;
+}
+
 void vf_sys_free(VfSysAudio *s)
 {
+    if (!s) return;
     vf_sys_stop(s);
     if (s->sink_ready) { vf_sink_free(&s->sink); s->sink_ready = 0; }
     if (s->ref_ready) { vf_sink_free(&s->ref); s->ref_ready = 0; }
@@ -61,7 +73,8 @@ void vf_sys_free(VfSysAudio *s)
 
 void vf_sys_read(void *ctx, float *dst, int n)
 {
+    if (!dst || n <= 0) return;
     VfSysAudio *s = (VfSysAudio *)ctx;
-    if (atomic_load_explicit(&s->running, memory_order_acquire)) vf_sink_read(&s->sink, dst, n);
+    if (s && atomic_load_explicit(&s->running, memory_order_acquire)) vf_sink_read(&s->sink, dst, n);
     else memset(dst, 0, (size_t)n * sizeof *dst);
 }

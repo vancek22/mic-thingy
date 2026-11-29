@@ -171,7 +171,8 @@ def build_val_set(cfg: Config, out_dir: str) -> List[Tuple[str, str]]:
     os.makedirs(out_dir, exist_ok=True)
     listing = os.path.join(out_dir, "pairs.txt")
     if os.path.exists(listing):
-        return [tuple(l.split("\t")) for l in open(listing, encoding="utf-8").read().splitlines() if l]
+        with open(listing, encoding="utf-8") as f:
+            return [tuple(l.split("\t")) for l in f.read().splitlines() if l]
     d = cfg.data
     corpus = Corpus(d.val_speech_dirs or d.speech_dirs, d.val_noise_dirs, d.rir_dirs)
     rng = np.random.default_rng(12345)

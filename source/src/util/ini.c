@@ -63,7 +63,7 @@ static void parse_line(VfIni *ini, char *line, char *section, size_t secn)
 int vf_ini_parse(VfIni *ini, const char *text)
 {
     memset(ini, 0, sizeof *ini);
-    char section[64] = "", line[512];
+    char section[64] = "", line[1024];
     const char *p = text;
     if ((unsigned char)p[0] == 0xEF && (unsigned char)p[1] == 0xBB && (unsigned char)p[2] == 0xBF) p += 3;  /* BOM */
     while (*p) {

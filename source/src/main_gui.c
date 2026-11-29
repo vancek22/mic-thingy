@@ -119,14 +119,22 @@ static const FontFam k_fonts_ui[] = {
     { "calibri", "Calibri", "C:/Windows/Fonts/calibri.ttf", "C:/Windows/Fonts/calibrib.ttf" },
     { "trebuc", "Trebuchet MS", "C:/Windows/Fonts/trebuc.ttf", "C:/Windows/Fonts/trebucbd.ttf" },
     { "dejavu", "DejaVu Sans", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" },
+    { "dejavu", "DejaVu Sans", "/usr/share/fonts/TTF/DejaVuSans.ttf", "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf" },
+    { "dejavu", "DejaVu Sans", "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf", "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans-Bold.ttf" },
     { "noto", "Noto Sans", "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf", "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf" },
+    { "noto", "Noto Sans", "/usr/share/fonts/noto/NotoSans-Regular.ttf", "/usr/share/fonts/noto/NotoSans-Bold.ttf" },
+    { "noto", "Noto Sans", "/usr/share/fonts/google-noto/NotoSans-Regular.ttf", "/usr/share/fonts/google-noto/NotoSans-Bold.ttf" },
 };
 static const FontFam k_fonts_mono[] = {
     { "lucon", "Lucida Console", "C:/Windows/Fonts/lucon.ttf", "C:/Windows/Fonts/lucon.ttf" },
     { "consola", "Consolas", "C:/Windows/Fonts/consola.ttf", "C:/Windows/Fonts/consolab.ttf" },
     { "cour", "Courier New", "C:/Windows/Fonts/cour.ttf", "C:/Windows/Fonts/courbd.ttf" },
     { "dejavumono", "DejaVu Sans Mono", "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf" },
+    { "dejavumono", "DejaVu Sans Mono", "/usr/share/fonts/TTF/DejaVuSansMono.ttf", "/usr/share/fonts/TTF/DejaVuSansMono-Bold.ttf" },
+    { "dejavumono", "DejaVu Sans Mono", "/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono.ttf", "/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono-Bold.ttf" },
     { "notomono", "Noto Sans Mono", "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf", "/usr/share/fonts/truetype/noto/NotoSansMono-Bold.ttf" },
+    { "notomono", "Noto Sans Mono", "/usr/share/fonts/noto/NotoSansMono-Regular.ttf", "/usr/share/fonts/noto/NotoSansMono-Bold.ttf" },
+    { "notomono", "Noto Sans Mono", "/usr/share/fonts/google-noto/NotoSansMono-Regular.ttf", "/usr/share/fonts/google-noto/NotoSansMono-Bold.ttf" },
 };
 #define NFONTS(t) (int)(sizeof t / sizeof t[0])
 
@@ -141,10 +149,14 @@ static const FontFam *font_find(const FontFam *tbl, int n, const char *id)
 /* next / previous installed family; the first stop is "" (default) */
 static void font_cycle(char *id, size_t idn, const FontFam *tbl, int n, int dir)
 {
-    int avail[16], na = 0, cur = 0;
+    int avail[32], na = 0, cur = 0;
     avail[na++] = -1;
-    for (int i = 0; i < n && na < 16; i++)
-        if (FileExists(tbl[i].reg)) avail[na++] = i;
+    for (int i = 0; i < n && na < 32; i++) {
+        if (!FileExists(tbl[i].reg)) continue;
+        int dup = 0;
+        for (int k = 1; k < na; k++) if (!strcmp(tbl[avail[k]].id, tbl[i].id)) { dup = 1; break; }
+        if (!dup) avail[na++] = i;
+    }
     for (int k = 1; k < na; k++)
         if (!strcmp(tbl[avail[k]].id, id)) cur = k;
     cur = (cur + dir + na) % na;
@@ -401,23 +413,36 @@ static int g_demo;   /* --demo: generic device names, for public screenshots */
 static void build_list(char *out, size_t cap, const VfDeviceList *l, const char *demo_label)
 {
     out[0] = '\0';
+    if (l->count == 0) { snprintf(out, cap, "%s", tr(S_NO_DEVICES)); return; }
     size_t len = 0;
     if (g_demo) {
-        for (int i = 0; i < l->count && len + 64 < cap; i++)
-            len += (size_t)snprintf(out + len, cap - len, i ? ";%s %d (USB Audio)" : "%s (USB Audio)", demo_label, i + 1);
+        for (int i = 0; i < l->count && len + 1 < cap; i++) {
+            int w = snprintf(out + len, cap - len, i ? ";%s %d (USB Audio)" : "%s (USB Audio)", demo_label, i + 1);
+            if (w < 0 || (size_t)w >= cap - len) { out[len] = '\0'; break; }
+            len += (size_t)w;
+        }
         return;
     }
-    for (int i = 0; i < l->count && len + 8 < cap; i++) {
-        char name[NAME_MAX_CHARS + 8];
+    for (int i = 0; i < l->count && len + 1 < cap; i++) {
+        char name[NAME_MAX_CHARS * 4 + 8];
         int n = 0, chars = 0;
-        for (const unsigned char *p = (const unsigned char *)l->dev[i].name; *p && n < (int)sizeof name - 4; p++) {
-            if ((*p & 0xC0) != 0x80 && ++chars > NAME_MAX_CHARS) { name[n++] = '.'; name[n++] = '.'; break; }
-            name[n++] = (*p == ';') ? ',' : (char)*p;
+        const unsigned char *p = (const unsigned char *)l->dev[i].name;
+        while (*p) {
+            int clen = (*p < 0x80) ? 1 : ((*p & 0xE0) == 0xC0) ? 2 : ((*p & 0xF0) == 0xE0) ? 3 : 4;
+            for (int k = 1; k < clen; k++) if (!p[k]) { clen = k; break; }
+            if (++chars > NAME_MAX_CHARS || n + clen > (int)sizeof name - 4) {
+                name[n++] = '.'; name[n++] = '.';
+                break;
+            }
+            for (int k = 0; k < clen; k++)
+                name[n++] = (p[k] == ';') ? ',' : (char)p[k];
+            p += clen;
         }
         name[n] = '\0';
-        len += (size_t)snprintf(out + len, cap - len, "%s%s", i ? ";" : "", name);
+        int w = snprintf(out + len, cap - len, "%s%s", i ? ";" : "", name);
+        if (w < 0 || (size_t)w >= cap - len) { out[len] = '\0'; break; }
+        len += (size_t)w;
     }
-    if (l->count == 0) snprintf(out, cap, "%s", tr(S_NO_DEVICES));
 }
 
 static float lin_to_db(float x) { return x > 1e-6f ? 20.0f * log10f(x) : -120.0f; }
@@ -497,6 +522,7 @@ static unsigned long long settings_hash(const VfSession *s, const VfSettings *st
     MIX(st->look.nav);
     MIX(st->compact); MIX(st->overlay); MIX(st->overlay_corner); MIX(st->per_mic); MIX(st->auto_mute_lock);
     MIX(st->auto_mute_idle_min); MIX(st->howl_guard); MIX(st->ptt_enabled); MIX(st->apps_enabled); MIX(st->sys_enabled); MIX(st->monitor_raw);
+    MIX(st->start_menu); MIX(st->hk_grab); MIX(st->n_apps);
     MIX((long long)(st->monitor_gain_db * 10)); MIX((long long)(st->board_gain_db * 10));
     MIX((long long)(st->sys_gain_db * 10)); MIX((long long)(st->sys_duck_db * 10));
     for (const char *p = st->sys_device; *p; p++) MIX(*p);
@@ -523,9 +549,12 @@ static void build_preset_list(char *out, size_t cap, VfPresetInfo *list, int *n)
     *n = vf_presets_list(list, VF_MAX_PRESETS);
     size_t len = 0;
     out[0] = '\0';
-    for (int i = 0; i < *n && len + 4 < cap; i++)
-        len += (size_t)snprintf(out + len, cap - len, "%s%s%s", i ? ";" : "",
-                                vf_preset_display_name(&list[i]), list[i].builtin ? "" : " *");
+    for (int i = 0; i < *n && len + 1 < cap; i++) {
+        int w = snprintf(out + len, cap - len, "%s%s%s", i ? ";" : "",
+                         vf_preset_display_name(&list[i]), list[i].builtin ? "" : " *");
+        if (w < 0 || (size_t)w >= cap - len) { out[len] = '\0'; break; }
+        len += (size_t)w;
+    }
 }
 
 static void fill_device_names(VfSettings *st, const VfSession *s, int in, int out, int mon, int mode)
@@ -599,8 +628,15 @@ static void reload_fonts(void)
 
 static int window_pos_ok(int x, int y)
 {
-    const int mon = GetCurrentMonitor();
-    return x > -200 && y > -20 && x < GetMonitorWidth(mon) - 100 && y < GetMonitorHeight(mon) - 100;
+    const int n = GetMonitorCount();
+    for (int i = 0; i < n; i++) {
+        const Vector2 mp = GetMonitorPosition(i);
+        const int mw = GetMonitorWidth(i), mh = GetMonitorHeight(i);
+        if (x > (int)mp.x - 200 && y > (int)mp.y - 20 &&
+            x < (int)mp.x + mw - 100 && y < (int)mp.y + mh - 100)
+            return 1;
+    }
+    return 0;
 }
 
 static void window_open(int minimized)
@@ -751,7 +787,7 @@ int main(int argc, char **argv)
     vf_automute_init(&U.am, vf_now_s());
     U.hk_capture = -1;
     U.app_active_rule = -1;
-    U.prev_sel_in = -2;
+    U.prev_mic_name[0] = '\0';
     if (vf_autostart_get()) vf_autostart_set(1);               /* repoint an existing autostart entry at the stable copy */
     if (st.start_menu) vf_startmenu_set(1);                   /* creates / repairs the Start menu shortcut (no-op elsewhere) */
     sync_hotkeys();
@@ -1021,6 +1057,7 @@ int main(int argc, char **argv)
             if (vf_preset_delete(gone) == 0) {
                 build_preset_list(list_presets, sizeof list_presets, presets, &n_presets);
                 sel_preset = shown_preset = 0;
+                vf_preset_apply(&s.pipe, presets[0].name);
                 snprintf(st.preset, sizeof st.preset, "%s", presets[0].name);
                 snprintf(note, sizeof note, tr(S_N_DELETED), gone);
             }
@@ -1138,7 +1175,9 @@ int main(int argc, char **argv)
         text(F.lcd, t, mx, y, vf_session_xruns(&s) ? C_AMBER : C_TEXT_DIM);
 
         /* ---- tabs: the main view (every effect and tool panel), settings, look ---- */
+        const int prev_tab = U.tab;
         GuiToggleGroup((Rectangle){ 282, TOP, 120, 24 }, tr(S_TABS_ALL), &U.tab);
+        if (U.tab != prev_tab) { ve_fx = -1; ve_param = -1; }
         if (U.tab == 1) draw_settings((Rectangle){ 282, TOP + 30, 0, 0 }, &s, &st, presets, n_presets, &sel_preset, tray_ok);
         else if (U.tab == 2) draw_look((Rectangle){ 282, TOP + 30, 0, 0 }, &s, &st);
         /* ---- main view: one scrolling 3-column grid; order from the Look layout, panels dragged by their title ---- */
@@ -1403,13 +1442,15 @@ int main(int argc, char **argv)
         fill_device_names(&st, &s, sel_in, sel_out, sel_mon, sel_mode);
         vf_settings_save(&st, &s.pipe, settings_file);
     }
+    vf_session_stop(&s);
     if (vf_rec_active(&U.rec)) vf_rec_stop(&U.rec);
     vf_rec_free(&U.rec);
-    vf_ab_free(&U.ab, NULL);
-    vf_overlay_stop();
+    vf_ab_free(&U.ab, &s.eng);
     atomic_store(&s.pipe.scope_ring, NULL);
     vf_ring_free(&U.scope);
+    vf_overlay_stop();
     vf_tray_stop();
+    vf_update_free(&g_upd);
     vf_session_free(&s);
     window_close();
     free(file_buf);

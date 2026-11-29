@@ -46,6 +46,7 @@ static void agc_process(Fx *fx, float *buf, int n, FxFrameCtx *ctx)
         if (want < next) k = fminf(1.0f, k * 4.0f);               /* loud parts come down faster */
         next += (want - next) * k;
     }
+    if (next > s->max_gain_db) next = s->max_gain_db;
     /* linear gain ramp across the frame: no steps */
     const float g0 = vf_db_to_lin(s->gain_db), g1 = vf_db_to_lin(next);
     for (int i = 0; i < n; i++) buf[i] *= g0 + (g1 - g0) * ((float)(i + 1) / (float)n);
@@ -54,6 +55,7 @@ static void agc_process(Fx *fx, float *buf, int n, FxFrameCtx *ctx)
 
 static void agc_set_param(Fx *fx, int id, float v)
 {
+    if (id < 0 || id >= (int)(sizeof k_params / sizeof k_params[0])) return;
     AgcState *s = (AgcState *)fx->state;
     v = vf_clampf(v, k_params[id].min, k_params[id].max);
     if (id == AGC_TARGET_DB) s->target_db = v;

@@ -4,6 +4,7 @@ out/
 .vs/
 .vscode/
 .idea/
+.claude/
 *.obj
 *.o
 *.a

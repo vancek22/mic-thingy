@@ -16,7 +16,7 @@ def save(path: str, model, cfg: Config, step: int, opt=None, sched=None, best: f
 
 def load(path: str, device: str = "cpu"):
     """-> (model in eval mode, cfg, stft module, raw checkpoint dict)"""
-    ck = torch.load(path, map_location=device, weights_only=False)
+    ck = torch.load(path, map_location=device, weights_only=True)
     cfg = _merge(Config(), ck["config"])
     model = build_model(cfg)
     model.load_state_dict(ck["model"])

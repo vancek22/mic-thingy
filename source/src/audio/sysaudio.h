@@ -22,6 +22,7 @@ void vf_sys_init(VfSysAudio *s);
 /* playback_id: the device whose output to capture (NULL = default). 0 = ok. */
 int  vf_sys_start(VfSysAudio *s, ma_context *ctx, const ma_device_id *playback_id);
 void vf_sys_stop(VfSysAudio *s);
+int  vf_sys_running(const VfSysAudio *s);
 void vf_sys_free(VfSysAudio *s);
 
 /* MixSource.read callback (audio thread). */

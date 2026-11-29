@@ -17,6 +17,7 @@ static void fill(VfDeviceList *out, const ma_device_info *info, ma_uint32 n)
 
 int vf_devices_enumerate(ma_context *ctx, VfDeviceList *capture, VfDeviceList *playback)
 {
+    if (!ctx) return -1;
     ma_device_info *pb, *cap;
     ma_uint32 npb, ncap;
     if (ma_context_get_devices(ctx, &pb, &npb, &cap, &ncap) != MA_SUCCESS)
@@ -28,6 +29,7 @@ int vf_devices_enumerate(ma_context *ctx, VfDeviceList *capture, VfDeviceList *p
 
 int vf_contains_ci(const char *hay, const char *needle)
 {
+    if (!hay || !needle) return 0;
     size_t nl = strlen(needle);
     if (nl == 0) return 1;
     for (; *hay; hay++) {
@@ -41,6 +43,7 @@ int vf_contains_ci(const char *hay, const char *needle)
 
 int vf_devices_find(const VfDeviceList *list, const char *needle)
 {
+    if (!list || !needle) return -1;
     for (int i = 0; i < list->count; i++)
         if (vf_contains_ci(list->dev[i].name, needle)) return i;
     return -1;

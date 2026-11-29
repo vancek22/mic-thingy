@@ -29,9 +29,12 @@ def main():
     tmp = os.path.join(HERE, "runs", "_export_c.pt")
     os.makedirs(os.path.dirname(tmp), exist_ok=True)
     torch.save({"model": model.state_dict(), "hidden": model.h, "step": 0}, tmp)
-    sys.argv = ["export.py", tmp]
-    tools_export.main()
-    os.remove(tmp)
+    try:
+        sys.argv = ["export.py", tmp]
+        tools_export.main()
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
 
 
 if __name__ == "__main__":

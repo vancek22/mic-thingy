@@ -86,13 +86,15 @@ int vf_profile_save(const Pipeline *p, const char *device)
 {
     char path[VF_PATH_MAX], tmp[VF_PATH_MAX + 8];
     if (profile_path(device, path, sizeof path) != 0) return -1;
-    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    if ((size_t)snprintf(tmp, sizeof tmp, "%s.tmp", path) >= sizeof tmp) return -1;
     FILE *f = vf_fopen(tmp, "wb");
     if (!f) return -1;
     fprintf(f, "; mic thingy profile\n");     /* the device name stays out of the file: it could contain a line break */
     vf_fx_write_ini(f, p);
-    if (fclose(f) != 0) { vf_remove(tmp); return -1; }
-    return vf_replace_file(tmp, path);
+    const int werr = ferror(f);
+    if (fclose(f) != 0 || werr) { vf_remove(tmp); return -1; }
+    if (vf_replace_file(tmp, path) != 0) { vf_remove(tmp); return -1; }
+    return 0;
 }
 
 int vf_profile_load(Pipeline *p, const char *device)

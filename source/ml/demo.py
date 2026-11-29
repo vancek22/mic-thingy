@@ -44,7 +44,7 @@ def main():
 
         def cb(indata, outdata, frames, t, status):
             y = s.process(indata[:, 0].copy())
-            outdata[:, 0] = np.pad(y, (0, frames - len(y)))[:frames]
+            outdata[:, 0] = np.pad(y, (0, max(0, frames - len(y))))[:frames]
         dev = (find(a.inp, "in") if a.inp else None, find(a.out, "out") if a.out else None)
         with sd.Stream(samplerate=sr, blocksize=stft.hop, channels=1, dtype="float32", callback=cb, device=dev):
             print(f"running ({stft.latency() / sr * 1000:.0f} ms algorithmic latency); Ctrl+C to stop")

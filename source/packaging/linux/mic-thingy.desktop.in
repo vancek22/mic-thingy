@@ -8,5 +8,5 @@ Icon=mic-thingy
 Terminal=false
 Categories=AudioVideo;Audio;
 Keywords=microphone;mic;noise;filter;rnnoise;
-StartupWMClass=mic-thingy
+StartupWMClass=mic thingy
 @EXTRA@

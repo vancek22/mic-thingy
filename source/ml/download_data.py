@@ -10,6 +10,7 @@ The full Microsoft DNS Challenge set (~1 TB) is fetched with Microsoft's own scr
 from __future__ import annotations
 
 import argparse
+import ntpath
 import os
 import shutil
 import sys
@@ -52,11 +53,15 @@ def fetch(url: str, dst: str) -> str:
 def extract(archive: str, dst: str, keep: bool) -> None:
     print(f"extracting {os.path.basename(archive)}")
     if archive.endswith(".zip"):
+        dst_real = os.path.realpath(dst)
         with zipfile.ZipFile(archive) as z:
             for m in z.namelist():                       # no absolute paths / .. escapes
-                if m.startswith("/") or ".." in m.split("/"):
+                if "\\" in m or m.startswith("/") or ntpath.splitdrive(m)[0] or os.path.splitdrive(m)[0] or ".." in m.split("/"):
                     raise RuntimeError(f"unsafe path in archive: {m}")
-            z.extractall(dst)
+                target = os.path.realpath(os.path.join(dst_real, m))
+                if os.path.commonpath([dst_real, target]) != dst_real:
+                    raise RuntimeError(f"unsafe path in archive: {m}")
+            z.extractall(dst_real)
     else:
         with tarfile.open(archive) as t:
             t.extractall(dst, filter="data")

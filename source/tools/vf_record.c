@@ -31,18 +31,20 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--seconds") && i + 1 < argc) seconds = atof(argv[++i]);
         else out = argv[i];
     }
-    if (!out) { fprintf(stderr, "usage: vf-record [--in NAME] [--seconds S] out.wav\n"); return 2; }
+    if (!out || seconds <= 0.0) { fprintf(stderr, "usage: vf-record [--in NAME] [--seconds S] out.wav\n"); return 2; }
 
     ma_context ctx;
     if (ma_context_init(NULL, 0, NULL, &ctx) != MA_SUCCESS) return 1;
     static VfDeviceList caps;
     vf_devices_enumerate(&ctx, &caps, NULL);
     int ci = vf_devices_find(&caps, in_name);
-    if (ci < 0) { fprintf(stderr, "capture device '%s' not found\n", in_name); return 1; }
+    if (ci < 0) { fprintf(stderr, "capture device '%s' not found\n", in_name); ma_context_uninit(&ctx); return 1; }
 
     Rec r;
     r.len = (long)(seconds * 48000);
+    if (r.len <= 0) { fprintf(stderr, "invalid --seconds\n"); ma_context_uninit(&ctx); return 2; }
     r.buf = (float *)calloc((size_t)r.len, sizeof(float));
+    if (!r.buf) { fprintf(stderr, "out of memory\n"); ma_context_uninit(&ctx); return 1; }
     atomic_init(&r.pos, 0);
     ma_device_config cfg = ma_device_config_init(ma_device_type_capture);
     cfg.sampleRate = 48000;
@@ -52,8 +54,17 @@ int main(int argc, char **argv)
     cfg.dataCallback = cb;
     cfg.pUserData = &r;
     ma_device dev;
-    if (ma_device_init(&ctx, &cfg, &dev) != MA_SUCCESS || ma_device_start(&dev) != MA_SUCCESS) {
+    if (ma_device_init(&ctx, &cfg, &dev) != MA_SUCCESS) {
         fprintf(stderr, "cannot open %s\n", caps.dev[ci].name);
+        ma_context_uninit(&ctx);
+        free(r.buf);
+        return 1;
+    }
+    if (ma_device_start(&dev) != MA_SUCCESS) {
+        fprintf(stderr, "cannot start %s\n", caps.dev[ci].name);
+        ma_device_uninit(&dev);
+        ma_context_uninit(&ctx);
+        free(r.buf);
         return 1;
     }
     while (atomic_load(&r.pos) < r.len) vf_sleep_ms(20);

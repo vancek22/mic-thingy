@@ -28,8 +28,19 @@ void vf_rgb_format(unsigned rgb, char out[8]) { snprintf(out, 8, "#%06x", rgb & 
 static VfRgba rgba_from(unsigned rgb) { return (VfRgba){ (unsigned char)(rgb >> 16), (unsigned char)(rgb >> 8), (unsigned char)rgb, 255 }; }
 static unsigned rgb_of(VfRgba c) { return (unsigned)c.r << 16 | (unsigned)c.g << 8 | c.b; }
 
-static float clampf(float v, float lo, float hi) { return v < lo ? lo : v > hi ? hi : v; }
+static float clampf(float v, float lo, float hi) { if (!isfinite(v)) return lo; return v < lo ? lo : v > hi ? hi : v; }
 static int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
+
+static int parse_float(const char *s, float *out)
+{
+    char *end;
+    const double d = strtod(s, &end);
+    if (end == s || !isfinite(d)) return 0;
+    const float f = (float)d;
+    if (!isfinite(f)) return 0;
+    *out = f;
+    return 1;
+}
 
 /* hue rotation in HSV (degrees); grey stays grey */
 static VfRgba rotate_hue(VfRgba c, int deg)
@@ -147,10 +158,10 @@ int vf_look_apply(VfLook *l, const char *key, const char *value)
         snprintf(key[5] == 'u' ? l->font_ui : l->font_lcd, 24, "%s", value);
         return 1;
     }
-    if (!strcmp(key, "meter_warn")) { l->meter_warn_db = clampf((float)atof(value), -40.0f, -6.0f); return 1; }
-    if (!strcmp(key, "meter_clip")) { l->meter_clip_db = clampf((float)atof(value), -20.0f, 0.0f); return 1; }
-    if (!strcmp(key, "meter_hold")) { l->meter_hold_s = clampf((float)atof(value), 0.0f, 10.0f); return 1; }
-    if (!strcmp(key, "meter_fall")) { l->meter_fall = clampf((float)atof(value), 5.0f, 120.0f); return 1; }
+    if (!strcmp(key, "meter_warn")) { float v; if (!parse_float(value, &v)) return 0; l->meter_warn_db = clampf(v, -40.0f, -6.0f); return 1; }
+    if (!strcmp(key, "meter_clip")) { float v; if (!parse_float(value, &v)) return 0; l->meter_clip_db = clampf(v, -20.0f, 0.0f); return 1; }
+    if (!strcmp(key, "meter_hold")) { float v; if (!parse_float(value, &v)) return 0; l->meter_hold_s = clampf(v, 0.0f, 10.0f); return 1; }
+    if (!strcmp(key, "meter_fall")) { float v; if (!parse_float(value, &v)) return 0; l->meter_fall = clampf(v, 5.0f, 120.0f); return 1; }
     if (!strcmp(key, "main")) {
         int ok;
         const unsigned v = vf_rgb_parse(value, &ok);
@@ -158,7 +169,7 @@ int vf_look_apply(VfLook *l, const char *key, const char *value)
         return ok;
     }
     if (!strcmp(key, "nav")) { l->nav = clampi(atoi(value), 0, 2); return 1; }
-    if (!strcmp(key, "main_bright")) { l->main_bright = clampf((float)atof(value), 0.6f, 1.8f); return 1; }
+    if (!strcmp(key, "main_bright")) { float v; if (!parse_float(value, &v)) return 0; l->main_bright = clampf(v, 0.6f, 1.8f); return 1; }
     if (!strcmp(key, "preset")) {
         if (*value && !id_ok(value)) return 0;
         snprintf(l->preset, sizeof l->preset, "%s", value);
@@ -257,7 +268,7 @@ int vf_look_from_text(VfLook *l, char *theme_id, size_t theme_n, const char *tex
     VfLook next = *l;
     char tid[24];
     snprintf(tid, sizeof tid, "%s", theme_id);
-    char line[300];
+    char line[640];
     while (text && *text) {
         size_t n = 0;
         while (text[n] && text[n] != '\n' && text[n] != '\r') n++;

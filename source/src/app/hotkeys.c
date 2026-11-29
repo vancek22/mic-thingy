@@ -43,7 +43,11 @@ int vf_hotkey_parse(const char *text, VfHotkey *hk)
     char tok[24];
     int t = 0;
     for (const char *p = text;; p++) {
-        if (*p == '+' || *p == '\0' || *p == ' ') {
+        const int is_num_plus = (*p == '+' && t == 3 &&
+            tolower((unsigned char)tok[0]) == 'n' &&
+            tolower((unsigned char)tok[1]) == 'u' &&
+            tolower((unsigned char)tok[2]) == 'm');
+        if ((*p == '+' && !is_num_plus) || *p == '\0' || *p == ' ') {
             if (t > 0) {
                 tok[t] = '\0';
                 for (char *c = tok; *c; c++) *c = (char)tolower((unsigned char)*c);
@@ -139,10 +143,14 @@ void vf_hotkeys_grab(const VfHotkey *hks, int n)
     static int started;
     if (!started) {
         g_grab_ready = CreateEventW(NULL, FALSE, FALSE, NULL);
+        if (!g_grab_ready) return;
         HANDLE t = CreateThread(NULL, 0, grab_thread, NULL, 0, NULL);
-        if (!g_grab_ready || !t) return;
+        if (!t) { CloseHandle(g_grab_ready); g_grab_ready = NULL; return; }
         CloseHandle(t);
-        WaitForSingleObject(g_grab_ready, 2000);
+        if (WaitForSingleObject(g_grab_ready, 2000) == WAIT_OBJECT_0) {
+            CloseHandle(g_grab_ready);
+            g_grab_ready = NULL;
+        }
         started = 1;
     }
     GrabSet *g = (GrabSet *)calloc(1, sizeof *g);
@@ -185,7 +193,8 @@ int vf_hotkey_scan(void)
 {
     /* modifiers alone do not count; keys 8..254, skipping mouse buttons (1..6) */
     for (int vk = 8; vk < 255; vk++) {
-        if (vk == 0x10 || vk == 0x11 || vk == 0x12 || vk == 0xA0 || vk == 0xA1 || vk == 0xA2 || vk == 0xA3 || vk == 0xA4 || vk == 0xA5) continue;
+        if (vk == 0x10 || vk == 0x11 || vk == 0x12 || vk == 0x5B || vk == 0x5C ||
+            vk == 0xA0 || vk == 0xA1 || vk == 0xA2 || vk == 0xA3 || vk == 0xA4 || vk == 0xA5) continue;
         if (key_down(vk)) return vk;
     }
     return 0;

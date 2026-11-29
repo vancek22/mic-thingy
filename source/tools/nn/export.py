@@ -38,7 +38,7 @@ def main():
     ap.add_argument("--src", default=os.path.join(HERE, "..", "..", "src", "dsp", "nn_weights.c"))
     ap.add_argument("--golden", default=os.path.join(HERE, "..", "..", "tests", "nn_golden.h"))
     a = ap.parse_args()
-    ck = torch.load(a.ckpt)
+    ck = torch.load(a.ckpt, weights_only=True)
     m = L.Denoiser(ck["hidden"])
     m.load_state_dict(ck["model"])
     m.eval()

@@ -63,10 +63,12 @@ typedef struct Engine {
     float out_fifo[VF_OUT_FIFO];
     int   out_head, out_count;
     int   started;
-    int   prime_samples;     /* silence pre-filled on the first callback */
+    atomic_int prime_samples; /* silence pre-filled on the first callback */
     int   ftz_set;
     unsigned cap_mix_rate, play_mix_rate;   /* device mixer rates (shared-mode mix format), 0 = unknown */
 
+    atomic_int  running;     /* 1 while device is started */
+    atomic_uint cb_seq;      /* odd = inside engine_process_block, even = idle */
     atomic_uint underruns;   /* output starved after startup */
     atomic_uint overruns;    /* output FIFO overflowed */
 
@@ -104,6 +106,7 @@ int  engine_init(Engine *e, ma_context *ctx, Pipeline *pipe, const EngineConfig 
 int  engine_add_tap(Engine *e, VfSink *sink);       /* before engine_start */
 int  engine_start(Engine *e);
 void engine_stop(Engine *e);
+void engine_quiesce(Engine *e);   /* waits for any in-flight audio callback to finish */
 void engine_uninit(Engine *e);
 void engine_latency(const Engine *e, EngineLatency *out);   /* estimate, playback path */
 /* Multi-line human readable breakdown of engine_latency() (CLI diagnostics). */

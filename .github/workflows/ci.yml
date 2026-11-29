@@ -9,6 +9,9 @@ on:
       - "mic-thingy-linux"
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   windows:
     runs-on: windows-latest

@@ -79,7 +79,7 @@ static int check_text(const char *text, char *why, size_t whyn)
 
     /* round trip */
     if (!bad && !full && a.count > 0) {
-        size_t cap = (size_t)a.count * (64 + 64 + 256 + 16) + 16, used = 0;
+        size_t cap = (size_t)a.count * (sizeof a.e[0].section + sizeof a.e[0].key + sizeof a.e[0].value + 16) + 16, used = 0;
         char *out = (char *)malloc(cap);
         if (out) {
             for (int i = 0; i < a.count; i++)
@@ -176,11 +176,14 @@ static void mutate(Buf *b, const Buf *corpus, int ncorp, size_t max_len)
         case 2: if (b->n) { size_t at = below(b->n), l = 1 + below(16); if (at + l > b->n) l = b->n - at;
                             memmove(b->d + at, b->d + at + l, b->n - at - l); b->n -= l; } break;   /* delete range */
         case 3: if (b->n) { size_t at = below(b->n), l = 1 + below(64); if (at + l > b->n) l = b->n - at;
-                            unsigned char *tmp = (unsigned char *)malloc(l); memcpy(tmp, b->d + at, l);
+                            unsigned char *tmp = (unsigned char *)malloc(l);
+                            if (!tmp) { fprintf(stderr, "out of memory\n"); exit(2); }
+                            memcpy(tmp, b->d + at, l);
                             insert(b, below(b->n + 1), tmp, l, max_len); free(tmp); } break;      /* duplicate range */
         case 4: { const char *t = k_tokens[below(sizeof k_tokens / sizeof k_tokens[0])];
                   insert(b, below(b->n + 1), t, strlen(t), max_len); break; }
         case 5: { size_t l = 100 + below(600); unsigned char *tmp = (unsigned char *)malloc(l);       /* very long line */
+                  if (!tmp) { fprintf(stderr, "out of memory\n"); exit(2); }
                   memset(tmp, "abc =;[]"[below(8)], l); insert(b, below(b->n + 1), tmp, l, max_len); free(tmp); break; }
         case 6: { const unsigned char z = (unsigned char)(below(3) == 0 ? 0 : below(3) == 0 ? '\r' : '\n');
                   if (b->n) { b->d[below(b->n)] = z; }

@@ -67,6 +67,21 @@ static void res_reset(AecState *s)
     s->hr_old[VF_MP_TAPS - 1] = s->hr_cur[VF_MP_TAPS - 1] = 1.0f;     /* identity until the first filter is designed */
 }
 
+static void aec_reset_state(AecState *s, int clear_hist)
+{
+    memset(s->w, 0, sizeof s->w);
+    s->e_prev = s->pew = 0.0f;
+    s->pd = s->pe = s->pyf = 0.0f;
+    s->hold = s->conv = s->good_run = s->frozen_run = 0;
+    s->sdy = s->syy = s->apply = 0.0f;
+    res_reset(s);
+    if (clear_hist) {
+        memset(s->xh, 0, CAP * sizeof(float));
+        memset(s->xw, 0, CAP * sizeof(float));
+        s->wi = HIST;
+    }
+}
+
 /* power per bin (|X|^2, window 960 = previous + current frame) of two contiguous pieces */
 static void res_power(AecState *s, const float *a, int na, const float *b, int nb, float *p)
 {
@@ -177,7 +192,7 @@ static void aec_process(Fx *fx, float *buf, int n, FxFrameCtx *ctx)
 {
     (void)ctx;
     AecState *s = (AecState *)fx->state;
-    if (!s->ref || n > VF_FRAME_SIZE) return;
+    if (!s->ref || n <= 0 || n > VF_FRAME_SIZE) return;
 
     /* 1) append the next n reference samples to the history */
     if (s->wi + n > CAP) {
@@ -194,8 +209,8 @@ static void aec_process(Fx *fx, float *buf, int n, FxFrameCtx *ctx)
     /* 2) cancel sample by sample. x[i - D - k] is the reference k samples before "now - D". */
     const int D = s->delay;
     float xmax = 0.0f;                   /* Geigel: largest reference magnitude in the filter window */
-    for (int k = 0; k < AEC_TAPS + n; k++) {
-        const float v = fabsf(x[-D - k]);
+    for (int k = 0; k < AEC_TAPS + n - 1; k++) {
+        const float v = fabsf(x[n - 1 - D - k]);
         if (v > xmax) xmax = v;
     }
     double en = 0.0, enw = 0.0;
@@ -245,12 +260,14 @@ static void aec_process(Fx *fx, float *buf, int n, FxFrameCtx *ctx)
             vf_axpy(s->w, xw + (xi - x) - (AEC_TAPS - 1), g, AEC_TAPS);
         }
         /* slide the energy window by one sample */
-        const float newest = xi[1], oldest = xi[-(AEC_TAPS - 1)];
-        en += (double)newest * newest - (double)oldest * oldest;
-        if (en < 0.0) en = 0.0;
-        const float newest_w = xw[i - D + 1], oldest_w = xw[i - D - (AEC_TAPS - 1)];
-        enw += (double)newest_w * newest_w - (double)oldest_w * oldest_w;
-        if (enw < 0.0) enw = 0.0;
+        if (i + 1 < n) {
+            const float newest = xi[1], oldest = xi[-(AEC_TAPS - 1)];
+            en += (double)newest * newest - (double)oldest * oldest;
+            if (en < 0.0) en = 0.0;
+            const float newest_w = xw[i - D + 1], oldest_w = xw[i - D - (AEC_TAPS - 1)];
+            enw += (double)newest_w * newest_w - (double)oldest_w * oldest_w;
+            if (enw < 0.0) enw = 0.0;
+        }
     }
 
     /* 3) subtract the estimate only as far as it is really in the microphone signal. A true echo estimate correlates
@@ -282,9 +299,16 @@ static void aec_process(Fx *fx, float *buf, int n, FxFrameCtx *ctx)
 
 static void aec_set_param(Fx *fx, int id, float v)
 {
+    if (id < 0 || id >= (int)(sizeof k_params / sizeof k_params[0])) return;
     AecState *s = (AecState *)fx->state;
     v = vf_clampf(v, k_params[id].min, k_params[id].max);
-    if (id == AEC_DELAY_MS) { const int d = (int)(v * 48.0f); if (d != s->delay) { s->delay = d; s->conv = 0; memset(s->w, 0, sizeof s->w); s->sdy = s->syy = s->apply = 0.0f; res_reset(s); } }
+    if (id == AEC_DELAY_MS) {
+        const int d = (int)(v * 48.0f);
+        if (d != s->delay) {
+            s->delay = d;
+            aec_reset_state(s, 0);
+        }
+    }
     else if (id == AEC_STRENGTH) s->mu = v;
     else if (id == AEC_SUPPRESS) {
         const int was_off = s->sup_db <= 0.01f;
@@ -292,6 +316,14 @@ static void aec_set_param(Fx *fx, int id, float v)
         s->gmin = powf(10.0f, -v / 20.0f);
         if (was_off && v > 0.01f) res_reset(s);                          /* switched on: no stale spectra */
     }
+}
+
+static void aec_reset(Fx *fx)
+{
+    AecState *s = (AecState *)fx->state;
+    if (!s) return;
+    if (s->ref) vf_sink_flush(s->ref);
+    aec_reset_state(s, 1);
 }
 
 static void aec_destroy(Fx *fx)
@@ -309,6 +341,7 @@ void fx_aec_make(Fx *fx)
     fx->init = aec_init;
     fx->process = aec_process;
     fx->set_param = aec_set_param;
+    fx->reset = aec_reset;
     fx->destroy = aec_destroy;
     fx->params = k_params;
     fx->n_params = (int)(sizeof k_params / sizeof k_params[0]);

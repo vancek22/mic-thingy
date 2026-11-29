@@ -49,14 +49,15 @@ int vf_appwatch_list(char (*out)[VF_APP_NAME], int max)
 #ifdef _WIN32
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snap == INVALID_HANDLE_VALUE) return 0;
-    PROCESSENTRY32 pe;
+    PROCESSENTRY32W pe;
     pe.dwSize = sizeof pe;
-    if (Process32First(snap, &pe)) {
+    if (Process32FirstW(snap, &pe)) {
         do {
-            const char *nm = pe.szExeFile;
+            char nm[MAX_PATH * 3];
+            if (WideCharToMultiByte(CP_UTF8, 0, pe.szExeFile, -1, nm, (int)sizeof nm, NULL, NULL) <= 0) continue;
             const size_t L = strlen(nm);
             if (L > 4 && !_stricmp(nm + L - 4, ".exe")) n = add_unique(out, n, max, nm);   /* skips [System Process] and friends */
-        } while (Process32Next(snap, &pe));
+        } while (Process32NextW(snap, &pe));
     }
     CloseHandle(snap);
 #else

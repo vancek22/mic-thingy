@@ -2,10 +2,16 @@
 #ifndef VF_THREAD_H
 #define VF_THREAD_H
 
+#ifndef _WIN32
+#include <pthread.h>
+#endif
+
 typedef struct VfThread {
-    void *handle;          /* HANDLE or pthread_t storage */
+    void *handle;          /* HANDLE on Windows */
     int started;
-    unsigned long long pt; /* pthread_t on POSIX */
+#ifndef _WIN32
+    pthread_t pt;
+#endif
 } VfThread;
 
 int  vf_thread_start(VfThread *t, void (*fn)(void *), void *arg);   /* 0 = ok */

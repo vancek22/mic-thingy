@@ -82,14 +82,26 @@ int main(int argc, char **argv)
     int oi = vf_devices_find(&plays, out_name), ii = vf_devices_find(&caps, in_name);
     if (oi < 0 || ii < 0) {
         fprintf(stderr, "device not found (out '%s': %d, in '%s': %d)\n", out_name, oi, in_name, ii);
+        ma_context_uninit(&ctx);
         return 1;
     }
 
     Rig r;
     memset(&r, 0, sizeof r);
     r.len = (long)(seconds * SR);
+    if (r.len <= 0) {
+        fprintf(stderr, "invalid --seconds\n");
+        ma_context_uninit(&ctx);
+        return 2;
+    }
     r.play = (float *)calloc((size_t)r.len, sizeof(float));
     r.rec = (float *)calloc((size_t)r.len, sizeof(float));
+    if (!r.play || !r.rec) {
+        fprintf(stderr, "out of memory\n");
+        free(r.play); free(r.rec);
+        ma_context_uninit(&ctx);
+        return 1;
+    }
     r.min_block = 1u << 30;
     atomic_init(&r.pos_out, 0);
     atomic_init(&r.pos_in, 0);
@@ -143,7 +155,13 @@ int main(int argc, char **argv)
     const unsigned play_interm = dev.playback.intermediaryBufferCap, cap_interm = dev.capture.intermediaryBufferCap;
     printf("real buffers: capture %u frames, playback %u frames; miniaudio fixed-size buffers: capture %u, playback %u%s%s\n",
            cap_buf, play_buf, cap_interm, play_interm, fixed ? "  [--fixed]" : "", pro_audio ? "  [--pro-audio]" : "");
-    ma_device_start(&dev);
+    if (ma_device_start(&dev) != MA_SUCCESS) {
+        fprintf(stderr, "cannot start audio devices\n");
+        ma_device_uninit(&dev);
+        ma_context_uninit(&ctx);
+        free(r.play); free(r.rec);
+        return 1;
+    }
     while (atomic_load(&r.pos_in) < r.len) vf_sleep_ms(20);
     ma_device_stop(&dev);
     ma_device_uninit(&dev);

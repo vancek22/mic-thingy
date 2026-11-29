@@ -100,14 +100,15 @@ static DWORD WINAPI thread_main(LPVOID arg)
     wc.hInstance = GetModuleHandleW(NULL);
     wc.lpszClassName = L"MicThingyOverlay";
     RegisterClassW(&wc);
-    g_hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+    HWND h = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
                              wc.lpszClassName, L"mic thingy overlay", WS_POPUP, 0, 0, OVL_SIZE, OVL_SIZE,
                              NULL, NULL, wc.hInstance, NULL);
-    if (g_hwnd) SetTimer(g_hwnd, TIMER_ID, 100, NULL);
+    g_hwnd = h;
+    if (h) SetTimer(h, TIMER_ID, 100, NULL);
     SetEvent(g_ready);
     MSG m;
-    while (g_hwnd && GetMessageW(&m, NULL, 0, 0) > 0) { TranslateMessage(&m); DispatchMessageW(&m); }
-    if (g_hwnd) DestroyWindow(g_hwnd);
+    while (h && GetMessageW(&m, NULL, 0, 0) > 0) { TranslateMessage(&m); DispatchMessageW(&m); }
+    if (h) DestroyWindow(h);
     UnregisterClassW(wc.lpszClassName, wc.hInstance);
     return 0;
 }
@@ -119,10 +120,12 @@ int vf_overlay_start(int corner)
     atomic_store(&g_state, VF_OVL_HIDDEN);
     g_drawn = g_pos_corner = -1;
     g_ready = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!g_ready) return -1;
     g_thread = CreateThread(NULL, 0, thread_main, NULL, 0, &g_thread_id);
-    if (!g_thread) return -1;
+    if (!g_thread) { CloseHandle(g_ready); g_ready = NULL; return -1; }
     WaitForSingleObject(g_ready, 3000);
     CloseHandle(g_ready);
+    g_ready = NULL;
     if (!g_hwnd) { WaitForSingleObject(g_thread, 1000); CloseHandle(g_thread); g_thread = NULL; return -1; }
     atomic_store(&g_running, 1);
     return 0;

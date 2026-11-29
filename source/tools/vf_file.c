@@ -87,7 +87,21 @@ int main(int argc, char **argv)
     float *out = (float *)calloc((size_t)total, sizeof *out);
     float *dbg = dbg_path ? (float *)calloc((size_t)total * 4, sizeof *dbg) : NULL;
     FILE *csv = csv_path ? fopen(csv_path, "w") : NULL;
-    if (!out || (dbg_path && !dbg)) { fprintf(stderr, "out of memory\n"); return 1; }
+    if (!out || (dbg_path && !dbg)) {
+        fprintf(stderr, "out of memory\n");
+        if (csv) fclose(csv);
+        free(out); free(dbg); free(in);
+        pipeline_stop(&pipe);
+        if (refbuf) { vf_sink_free(&refsink); free(refbuf); }
+        return 1;
+    }
+    if (csv_path && !csv) {
+        perror(csv_path);
+        free(out); free(dbg); free(in);
+        pipeline_stop(&pipe);
+        if (refbuf) { vf_sink_free(&refsink); free(refbuf); }
+        return 1;
+    }
     if (csv) fprintf(csv, "frame,time_s,peak_in,peak_out,vad,gate_gain,comp_gr_db\n");
 
     float frame[VF_FRAME_SIZE], raw[VF_FRAME_SIZE];
@@ -157,6 +171,7 @@ int main(int argc, char **argv)
     }
     if (csv) fclose(csv);
     pipeline_stop(&pipe);
+    if (refbuf) { vf_sink_free(&refsink); free(refbuf); }
     free(in); free(out); free(dbg);
     return rc;
 }

@@ -81,6 +81,7 @@ static void br_process(Fx *fx, float *buf, int n, FxFrameCtx *ctx)
 
 static void br_set_param(Fx *fx, int id, float v)
 {
+    if (id < 0 || id >= (int)(sizeof k_params / sizeof k_params[0])) return;
     BrState *s = (BrState *)fx->state;
     v = vf_clampf(v, k_params[id].min, k_params[id].max);
     if (id == BREATH_DEPTH_DB) s->breath_db = v;

@@ -13,6 +13,7 @@ typedef struct VfSink {
     VfRing ring;
     /* consumer-thread state */
     int   target;            /* desired fill level, samples */
+    int   target_init;       /* initial target restored on flush */
     int   target_max;
     int   primed;
     float level_avg;

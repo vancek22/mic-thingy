@@ -4,6 +4,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 #include "app/version.h"
 #include "util/platform.h"
 #include "util/sha256.h"
@@ -13,13 +20,15 @@
 #define DL_HOST "github.com"
 #define DL_PREFIX "/vancek22/mic-thingy/releases/download/"
 #define MAX_BODY 65536
-#define MIN_EXE (256L * 1024)                /* a program smaller / bigger than this is not ours */
-#define MAX_EXE (64L * 1024 * 1024)
+#define MIN_EXE (256LL * 1024)               /* a program smaller / bigger than this is not ours */
+#define MAX_EXE (64LL * 1024 * 1024)
 #ifdef _WIN32
 #define ASSET_NAME "mic-thingy.exe"
 #else
 #define ASSET_NAME "mic-thingy-linux"
 #endif
+
+static char g_installed_exe[VF_PATH_MAX];
 
 /* ---------------------------------------------------------------- pure helpers */
 
@@ -44,8 +53,10 @@ int vf_version_cmp(const char *a, const char *b)
 
 static int tag_is_safe(const char *t)
 {
+    if (!t) return 0;
     const size_t l = strlen(t);
     if (l == 0 || l >= 40) return 0;
+    if (!strcmp(t, ".") || strstr(t, "..")) return 0;
     for (size_t i = 0; i < l; i++)
         if (!(isalnum((unsigned char)t[i]) || t[i] == '.' || t[i] == '-' || t[i] == '_')) return 0;
     return 1;
@@ -53,10 +64,14 @@ static int tag_is_safe(const char *t)
 
 int vf_update_parse(const char *json, char *tag, size_t n)
 {
+    if (!json || !tag || n == 0) return -1;
     const char *k = strstr(json, "\"tag_name\"");
     if (!k) return -1;
     k += 10;
-    while (*k == ' ' || *k == ':' || *k == '\t' || *k == '\n' || *k == '\r') k++;
+    while (*k == ' ' || *k == '\t' || *k == '\n' || *k == '\r') k++;
+    if (*k != ':') return -1;
+    k++;
+    while (*k == ' ' || *k == '\t' || *k == '\n' || *k == '\r') k++;
     if (*k != '"') return -1;
     k++;
     const char *e = strchr(k, '"');
@@ -77,6 +92,7 @@ const char *vf_update_asset_name(void) { return ASSET_NAME; }
 int vf_update_asset_path(const char *tag, const char *asset, char *out, size_t n)
 {
     if (!tag || !tag_is_safe(tag) || !asset || !*asset) return -1;
+    if (!strcmp(asset, ".") || strstr(asset, "..")) return -1;
     for (const char *a = asset; *a; a++)
         if (!(isalnum((unsigned char)*a) || *a == '.' || *a == '-' || *a == '_')) return -1;
     return (size_t)snprintf(out, n, DL_PREFIX "%s/%s", tag, asset) < n ? 0 : -1;
@@ -97,21 +113,29 @@ int vf_update_parse_sha(const char *text, char hex[65])
 
 int vf_update_verify(const char *path, const char *want_hex)
 {
+    if (!path || !want_hex || strlen(want_hex) != 64) return -1;
+    unsigned char m[4] = { 0 };
+#ifdef _WIN32
     FILE *f = vf_fopen(path, "rb");
     if (!f) return -1;
-    unsigned char m[4] = { 0 };
     const size_t got = fread(m, 1, 4, f);
     const int seek = fseek(f, 0, SEEK_END);
-    const long size = ftell(f);
+    const long long size = (long long)ftell(f);
     fclose(f);
     if (got != 4 || seek != 0 || size < MIN_EXE || size > MAX_EXE) return -1;
-#ifdef _WIN32
     if (m[0] != 'M' || m[1] != 'Z') return -1;
 #else
+    int fd = open(path, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) return -1;
+    struct stat st;
+    const ssize_t got = read(fd, m, 4);
+    const int st_ok = fstat(fd, &st) == 0 && S_ISREG(st.st_mode);
+    close(fd);
+    if (!st_ok || got != 4 || (long long)st.st_size < MIN_EXE || (long long)st.st_size > MAX_EXE) return -1;
     if (m[0] != 0x7f || m[1] != 'E' || m[2] != 'L' || m[3] != 'F') return -1;
 #endif
     char have[65];
-    if (strlen(want_hex) != 64 || vf_sha256_file(path, have) != 0) return -1;
+    if (vf_sha256_file(path, have) != 0) return -1;
     for (int i = 0; i < 64; i++)
         if (have[i] != (char)tolower((unsigned char)want_hex[i])) return -1;
     return 0;
@@ -203,10 +227,11 @@ static int http_get(char *buf, size_t cap)
 /* GET https://github.com<path> into the file `outfile` (redirects to the release CDN are followed by WinHTTP, never
  * from https to http). Returns the HTTP status (the file holds the body only for 200) or -1 on a network failure,
  * a body over max_bytes, or a body shorter than the announced length. */
-static int http_download(const char *path, const char *outfile, long max_bytes, VfUpdate *u)
+static int http_download(const char *path, const char *outfile, long long max_bytes, VfUpdate *u)
 {
-    wchar_t wpath[512];
+    wchar_t wpath[512], wout[VF_PATH_MAX];
     if (MultiByteToWideChar(CP_UTF8, 0, path, -1, wpath, 512) <= 0) return -1;
+    if (MultiByteToWideChar(CP_UTF8, 0, outfile, -1, wout, VF_PATH_MAX) <= 0) return -1;
     int status = -1;
     atomic_store(&u->got, 0);
     atomic_store(&u->total, 0);
@@ -227,23 +252,24 @@ static int http_download(const char *path, const char *outfile, long max_bytes, 
             sz = sizeof len;
             const int known = WinHttpQueryHeaders(req, WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER, NULL, &len, &sz,
                                                   WINHTTP_NO_HEADER_INDEX) != 0;
-            if (known) atomic_store(&u->total, (long)len);
-            FILE *f = vf_fopen(outfile, "wb");
+            if (known) atomic_store(&u->total, (long long)len);
+            DeleteFileW(wout);
+            HANDLE hf = CreateFileW(wout, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
             unsigned char *buf = (unsigned char *)malloc(65536);
-            long used = 0;
-            int ok = f && buf && !(known && (long)len > max_bytes);
+            long long used = 0;
+            int ok = (hf != INVALID_HANDLE_VALUE) && buf && !(known && (unsigned long long)len > (unsigned long long)max_bytes);
             while (ok) {
-                DWORD got = 0;
+                DWORD got = 0, written = 0;
                 if (!WinHttpReadData(req, buf, 65536, &got)) { ok = 0; break; }
                 if (got == 0) break;
-                used += (long)got;
-                if (used > max_bytes || fwrite(buf, 1, got, f) != got) { ok = 0; break; }
+                used += (long long)got;
+                if (used > max_bytes || !WriteFile(hf, buf, got, &written, NULL) || written != got) { ok = 0; break; }
                 atomic_store(&u->got, used);
             }
-            if (ok && known && used != (long)len) ok = 0;
-            if (f && fclose(f) != 0) ok = 0;
+            if (ok && known && used != (long long)len) ok = 0;
+            if (hf != INVALID_HANDLE_VALUE && !CloseHandle(hf)) ok = 0;
             free(buf);
-            if (!ok) status = -1;
+            if (!ok) { DeleteFileW(wout); status = -1; }
         }
     }
     if (req) WinHttpCloseHandle(req);
@@ -258,9 +284,6 @@ static void open_url(const char *url)
     if (MultiByteToWideChar(CP_UTF8, 0, url, -1, w, 300) > 0) ShellExecuteW(NULL, L"open", w, NULL, NULL, SW_SHOWNORMAL);
 }
 #else
-#include <fcntl.h>
-#include <sys/wait.h>
-#include <unistd.h>
 
 static int http_get(char *buf, size_t cap)
 {
@@ -269,10 +292,39 @@ static int http_get(char *buf, size_t cap)
                     "-w '\\n%{http_code}' https://" API_HOST API_PATH " 2>/dev/null", "r");
     if (!p) return -1;
     size_t used = 0, r;
+    char tail[32] = "";
+    size_t tail_len = 0;
+    int truncated = 0;
     while (used + 1 < cap && (r = fread(buf + used, 1, cap - 1 - used, p)) > 0) used += r;
     buf[used] = '\0';
+    if (used + 1 == cap) {
+        char extra[1024];
+        while ((r = fread(extra, 1, sizeof extra, p)) > 0) {
+            truncated = 1;
+            if (r >= sizeof tail) {
+                memcpy(tail, extra + r - sizeof tail, sizeof tail);
+                tail_len = sizeof tail;
+            } else {
+                const size_t keep = tail_len + r <= sizeof tail ? tail_len : sizeof tail - r;
+                memmove(tail, tail + tail_len - keep, keep);
+                memcpy(tail + keep, extra, r);
+                tail_len = keep + r;
+            }
+        }
+    }
     const int rc = pclose(p);
-    if (rc != 0 || used == 0) return -1;
+    if (rc != 0 || (used == 0 && !truncated)) return -1;
+    if (truncated) {
+        char endbuf[64];
+        const size_t btail = used < 32 ? used : 32;
+        memcpy(endbuf, buf + used - btail, btail);
+        memcpy(endbuf + btail, tail, tail_len);
+        endbuf[btail + tail_len] = '\0';
+        char *nl = strrchr(endbuf, '\n');
+        if (!nl) return -1;
+        const int code = atoi(nl + 1);
+        return code > 0 ? code : -1;
+    }
     char *nl = strrchr(buf, '\n');
     if (!nl) return -1;
     const int code = atoi(nl + 1);
@@ -281,34 +333,70 @@ static int http_get(char *buf, size_t cap)
 }
 
 /* curl with an argument vector (no shell, so the output path needs no quoting); https only, also after redirects.
- * curl --fail exits with 22 on an HTTP error: reported as 404 (= "that file is not part of the release"). */
-static int http_download(const char *path, const char *outfile, long max_bytes, VfUpdate *u)
+ * Captures actual HTTP code via -w '%{http_code}' over a pipe. */
+static int http_download(const char *path, const char *outfile, long long max_bytes, VfUpdate *u)
 {
-    char url[512], maxb[24];
+    char url[512], maxb[32];
     atomic_store(&u->got, 0);
     atomic_store(&u->total, 0);
     if ((size_t)snprintf(url, sizeof url, "https://" DL_HOST "%s", path) >= sizeof url) return -1;
-    snprintf(maxb, sizeof maxb, "%ld", max_bytes);
+    snprintf(maxb, sizeof maxb, "%lld", max_bytes);
+
+    unlink(outfile);
+    const int tfd = open(outfile, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    if (tfd < 0) return -1;
+    close(tfd);
+
+    int pfd[2];
+    if (pipe(pfd) != 0) { unlink(outfile); return -1; }
     const pid_t c = fork();
-    if (c < 0) return -1;
+    if (c < 0) { close(pfd[0]); close(pfd[1]); unlink(outfile); return -1; }
     if (c == 0) {
+        close(pfd[0]);
+        dup2(pfd[1], 1);
+        if (pfd[1] > 2) close(pfd[1]);
         const int nul = open("/dev/null", O_WRONLY);
-        if (nul >= 0) { dup2(nul, 1); dup2(nul, 2); }
-        execlp("curl", "curl", "-sSL", "--fail", "--proto", "=https", "--proto-redir", "=https", "--max-time", "300",
-               "--max-filesize", maxb, "-A", "mic-thingy", "-o", outfile, url, (char *)NULL);
+        if (nul >= 0) { dup2(nul, 2); if (nul > 2) close(nul); }
+        execlp("curl", "curl", "-sSL", "--proto", "=https", "--proto-redir", "=https", "--max-time", "300",
+               "--max-filesize", maxb, "-A", "mic-thingy", "-w", "%{http_code}", "-o", outfile, url, (char *)NULL);
         _exit(127);
     }
+    close(pfd[1]);
+    char codebuf[32];
+    size_t used = 0;
+    for (;;) {
+        const ssize_t r = read(pfd[0], codebuf + used, sizeof codebuf - 1 - used);
+        if (r > 0) { used += (size_t)r; if (used + 1 >= sizeof codebuf) break; }
+        else if (r == 0 || errno != EINTR) break;
+    }
+    char drain[64];
+    for (;;) {
+        const ssize_t dr = read(pfd[0], drain, sizeof drain);
+        if (dr > 0) continue;
+        if (dr < 0 && errno == EINTR) continue;
+        break;
+    }
+    close(pfd[0]);
+    codebuf[used] = '\0';
+
     int st = 0;
-    if (waitpid(c, &st, 0) < 0 || !WIFEXITED(st)) return -1;
-    const int code = WEXITSTATUS(st);
-    if (code == 0) {
-        FILE *f = vf_fopen(outfile, "rb");
-        long sz = -1;
-        if (f) { if (fseek(f, 0, SEEK_END) == 0) sz = ftell(f); fclose(f); }
-        atomic_store(&u->got, sz > 0 ? sz : 0);
+    pid_t wr;
+    do { wr = waitpid(c, &st, 0); } while (wr < 0 && errno == EINTR);
+    if (wr < 0 || !WIFEXITED(st)) { unlink(outfile); return -1; }
+
+    const int exit_code = WEXITSTATUS(st);
+    const int http_code = atoi(codebuf);
+    if (exit_code == 0 && http_code == 200) {
+        struct stat sb;
+        if (lstat(outfile, &sb) != 0 || !S_ISREG(sb.st_mode) || sb.st_size < 0 || (long long)sb.st_size > max_bytes) {
+            unlink(outfile);
+            return -1;
+        }
+        atomic_store(&u->got, (long long)sb.st_size);
         return 200;
     }
-    return code == 22 ? 404 : -1;
+    unlink(outfile);
+    return (http_code >= 100 && http_code != 200) ? http_code : -1;
 }
 
 static void open_url(const char *url)
@@ -346,7 +434,8 @@ int  vf_update_state(VfUpdate *u) { return atomic_load(&u->state); }
 
 void vf_update_check(VfUpdate *u)
 {
-    if (vf_update_state(u) == VF_UPD_CHECKING) return;
+    const int st = vf_update_state(u);
+    if (st == VF_UPD_CHECKING || st == VF_UPD_DOWNLOADING || st == VF_UPD_READY) return;
     vf_thread_join(&u->th);                                      /* previous run, already finished */
     u->th.started = 0;
     u->tag[0] = '\0';
@@ -358,6 +447,7 @@ void vf_update_check(VfUpdate *u)
 static int do_install(VfUpdate *u)
 {
     char exe[VF_PATH_MAX], tmp[VF_PATH_MAX + 16], shaf[VF_PATH_MAX + 32], path[300], want[65];
+    g_installed_exe[0] = '\0';
     if (vf_executable_path(exe, sizeof exe) != 0) return VF_UPD_FAIL;
     if ((size_t)snprintf(tmp, sizeof tmp, "%s.new", exe) >= sizeof tmp) return VF_UPD_FAIL;
     if ((size_t)snprintf(shaf, sizeof shaf, "%s.sha256", tmp) >= sizeof shaf) return VF_UPD_FAIL;
@@ -369,8 +459,22 @@ static int do_install(VfUpdate *u)
     int code = http_download(path, shaf, 4096, u);
     if (code == 404) { result = VF_UPD_NO_PACKAGE; goto done; }
     if (code != 200) goto done;
+#ifdef _WIN32
     FILE *f = vf_fopen(shaf, "rb");
     if (f) { n = fread(text, 1, 4096, f); fclose(f); }
+#else
+    {
+        int sfd = open(shaf, O_RDONLY | O_NOFOLLOW);
+        if (sfd >= 0) {
+            struct stat st;
+            if (fstat(sfd, &st) == 0 && S_ISREG(st.st_mode)) {
+                const ssize_t r = read(sfd, text, 4096);
+                if (r > 0) n = (size_t)r;
+            }
+            close(sfd);
+        }
+    }
+#endif
     text[n] = '\0';
     if (vf_update_parse_sha(text, want) != 0) goto done;
 
@@ -379,7 +483,8 @@ static int do_install(VfUpdate *u)
     if (code == 404) { result = VF_UPD_NO_PACKAGE; goto done; }
     if (code != 200) goto done;
     if (vf_update_verify(tmp, want) != 0) goto done;
-    if (vf_swap_file(tmp, exe) != 0) goto done;
+    snprintf(g_installed_exe, sizeof g_installed_exe, "%s", exe);
+    if (vf_swap_file(tmp, exe) != 0) { g_installed_exe[0] = '\0'; goto done; }
     result = VF_UPD_READY;
 done:
     vf_remove(shaf);
@@ -407,7 +512,11 @@ void vf_update_install(VfUpdate *u)
 int vf_update_restart(void)
 {
     char exe[VF_PATH_MAX];
-    if (vf_executable_path(exe, sizeof exe) != 0) return -1;
+    if (g_installed_exe[0]) {
+        snprintf(exe, sizeof exe, "%s", g_installed_exe);
+    } else if (vf_executable_path(exe, sizeof exe) != 0) {
+        return -1;
+    }
     return vf_spawn_after_update(exe, vf_current_pid());
 }
 

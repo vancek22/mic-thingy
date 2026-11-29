@@ -4,7 +4,7 @@
 static void text_fit_head(Font f, const char *s, float x, float y, float size, float maxw, Color c)
 {
     if (MeasureTextEx(f, s, size, 0).x <= maxw) { DrawTextEx(f, s, (Vector2){ x, y }, size, 0, c); return; }
-    char buf[96];
+    char buf[96] = "";
     size_t n = strlen(s);
     if (n > sizeof buf - 4) n = sizeof buf - 4;
     for (; n > 0; n--) {

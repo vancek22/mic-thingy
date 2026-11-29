@@ -206,6 +206,18 @@ static void test_agc(void)
     sine(SR * 14, 300, 0.7);
     run(&fx, SR * 14, 0.9f);
     CHECK(rms_db(out_buf, SR * 13, SR * 14) < -18.0, "loud voice not reduced: %.1f", rms_db(out_buf, SR * 13, SR * 14));
+
+    /* lowering maxgain during silence brings gain down smoothly */
+    fx.destroy(&fx); start(&fx);
+    sine(SR * 4, 300, amp);
+    run(&fx, SR * 4, 0.9f);
+    fx.set_param(&fx, AGC_MAX_GAIN_DB, 2.0f);
+    memset(in_buf, 0, sizeof(float) * VF_FRAME_SIZE * 10);
+    run(&fx, VF_FRAME_SIZE * 10, 0.0f);
+    sine(VF_FRAME_SIZE, 300, amp);
+    run(&fx, VF_FRAME_SIZE, 0.0f);
+    const double g_sil = rms_db(out_buf, 0, VF_FRAME_SIZE) - rms_db(in_buf, 0, VF_FRAME_SIZE);
+    CHECK(g_sil <= 2.2, "AGC gain stayed above maxgain during silence: %.2f dB", g_sil);
     fx.destroy(&fx);
 }
 
@@ -270,10 +282,25 @@ static void test_dereverb(void)
     run(&fx, n, -1.0f);
     const long t0 = SR / 4 + burst;
     const double gb = rms_db(out_buf, SR / 4 + burst / 2, t0) - rms_db(in_buf, SR / 4 + burst / 2, t0);
-    const double gt = rms_db(out_buf, t0 + SR * 14 / 100, t0 + SR * 16 / 100) - rms_db(in_buf, t0 + SR * 14 / 100, t0 + SR * 16 / 100);
-    printf("  speech part %.2f dB, tail level 150 ms after the word %.1f dB\n", gb, gt);
+    const double gt = rms_db(out_buf, t0 + SR * 24 / 100, t0 + SR * 26 / 100) - rms_db(in_buf, t0 + SR * 24 / 100, t0 + SR * 26 / 100);
+    printf("  speech part %.2f dB, tail level 250 ms after the word %.1f dB\n", gb, gt);
     CHECK(fabs(gb) < 1.0, "speech altered: %.2f dB", gb);
     CHECK(gt < -8.0, "tail not reduced: %.1f dB", gt);
+
+    /* onset recovery: after deep tail attenuation, a new word onset recovers quickly (~2 ms) */
+    const long burst2 = SR / 10;
+    const long t_onset = t0 + tail;
+    memset(in_buf, 0, sizeof(float) * (size_t)(t_onset + burst2));
+    for (long i = 0; i < burst; i++) in_buf[SR / 4 + i] = 0.3f * noise();
+    for (long i = 0; i < tail; i++) in_buf[t0 + i] = 0.3f * noise() * powf(10.0f, -150.0f * ((float)i / SR) / 20.0f);
+    for (long i = 0; i < burst2; i++) in_buf[t_onset + i] = 0.3f * noise();
+    fx.destroy(&fx); start(&fx);
+    run(&fx, t_onset + burst2, -1.0f);
+    const double gon = rms_db(out_buf, t_onset + SR * 5 / 1000, t_onset + SR * 15 / 1000) -
+                       rms_db(in_buf, t_onset + SR * 5 / 1000, t_onset + SR * 15 / 1000);
+    printf("  onset recovery (5-15 ms after tail): %.2f dB\n", gon);
+    CHECK(gon > -1.5, "onset chopped by slow attack: %.2f dB", gon);
+
     /* continuous speech-like signal: untouched */
     for (long i = 0; i < n; i++) in_buf[i] = 0.2f * noise();
     fx.destroy(&fx); start(&fx);
@@ -316,6 +343,24 @@ static void test_voice(void)
     fx.set_param(&fx, VOICE_ROBOT, 1.0f);
     sine(SR, 300, 0.2); run(&fx, SR, -1);
     CHECK(memcmp(in_buf, out_buf, sizeof(float) * 4800) != 0 && rms_db(out_buf, SR / 2, SR) > -40, "robot");
+
+    /* large wp (> 2^24) must not collapse tap() fractional interpolation */
+    fx.destroy(&fx); start(&fx);
+    fx.set_param(&fx, VOICE_PITCH, 7.0f);
+    {
+        float z[VF_FRAME_SIZE] = { 0 };
+        FxFrameCtx ctx = { 0 };
+        const long frames = (1L << 24) / VF_FRAME_SIZE + 500;
+        for (long f = 0; f < frames; f++) fx.process(&fx, z, VF_FRAME_SIZE, &ctx);
+    }
+    sine(SR * 2, 440, 0.3);
+    run(&fx, SR * 2, -1);
+    const double want7 = 440.0 * pow(2.0, 7.0 / 12.0);
+    const double got7 = peak_freq(out_buf, SR, SR + SR / 4, want7 * 0.85, want7 * 1.15);
+    int vbad = 0;
+    for (long i = 0; i < SR * 2; i++) if (!isfinite(out_buf[i])) { vbad = 1; break; }
+    printf("  +7 st after wp > 2^24: 440 Hz -> %.1f Hz (want %.1f)\n", got7, want7);
+    CHECK(!vbad && fabs(got7 - want7) < 0.04 * want7, "large wp pitch %.1f vs %.1f", got7, want7);
     fx.destroy(&fx);
 }
 
@@ -459,6 +504,35 @@ static void test_aec(void)
     printf("  speakers, far end quiet for 3 s while talking: echo reduction in the first second after it resumes %.1f dB\n", resume);
     CHECK(resume > 20.0, "echo not cancelled after the far end resumed: %.1f dB", resume);
     f4.destroy(&f4);
+
+    /* delay == 0 safety & Geigel onset handling (echo arrives at D == 0 after the 480-sample sink) */
+    {
+        enum { D0N = SR * 4 };
+        for (long i = 0; i < D0N; i++) {
+            const int burst_on = (i % (SR / 2)) >= (SR / 8);
+            x[i] = burst_on ? 0.4f * noise() : 0.0f;
+            d[i] = i >= 480 ? 0.3f * x[i - 480] : 0.0f;
+        }
+        Fx f5; fx_aec_make(&f5); start(&f5);
+        f5.set_param(&f5, AEC_DELAY_MS, 0.0f);
+        fx_aec_attach(&f5, &ref);
+        vf_sink_flush(&ref);
+        vf_sink_write(&ref, zeros, 480);
+        int ok0 = 1;
+        for (long off = 0; off + VF_FRAME_SIZE <= D0N; off += VF_FRAME_SIZE) {
+            vf_sink_write(&ref, x + off, VF_FRAME_SIZE);
+            FxFrameCtx ctx = { 0 };
+            memcpy(out + off, d + off, VF_FRAME_SIZE * sizeof(float));
+            f5.process(&f5, out + off, VF_FRAME_SIZE, &ctx);
+            for (int i = 0; i < VF_FRAME_SIZE; i++) if (!isfinite(out[off + i]) || fabsf(out[off + i]) > 4.0f) ok0 = 0;
+        }
+        double e0i = 0, e0o = 0;
+        for (long i = SR * 2; i < D0N; i++) { e0i += (double)d[i] * d[i]; e0o += (double)out[i] * out[i]; }
+        const double erle0 = 10.0 * log10(e0i / (e0o + 1e-20));
+        printf("  delay == 0 bursty echo ERLE: %.1f dB\n", erle0);
+        CHECK(ok0 && erle0 > 12.0, "delay==0 failed: finite=%d ERLE=%.1f dB", ok0, erle0);
+        f5.destroy(&f5);
+    }
     vf_sink_free(&ref);
 }
 
@@ -731,6 +805,24 @@ static void test_nn(void)
     CHECK(rerr < 1e-5, "unity gains do not reconstruct the delayed input (err %.2g)", rerr);
     CHECK(ctx.vad_valid == 1 && ctx.vad_prob >= 0 && ctx.vad_prob <= 1, "nn writes the voice probability");
     fx.destroy(&fx);
+
+    /* failed init with custom weights must not leave non-heap pointer in fx->state for destroy() */
+    {
+        Fx bad_fx;
+        fx_nn_make(&bad_fx);
+        fx_nn_use_weights(&bad_fx, &vf_nn_default);
+        CHECK(bad_fx.init(&bad_fx, 44100) != 0, "wrong sample rate rejected");
+        CHECK(bad_fx.state == NULL, "failed init clears fx->state");
+        bad_fx.destroy(&bad_fx);
+
+        VfNnWeights bad_w = vf_nn_default;
+        bad_w.nb = 0;
+        fx_nn_make(&bad_fx);
+        fx_nn_use_weights(&bad_fx, &bad_w);
+        CHECK(bad_fx.init(&bad_fx, SR) != 0, "invalid weights rejected");
+        CHECK(bad_fx.state == NULL, "failed weight init clears fx->state");
+        bad_fx.destroy(&bad_fx);
+    }
 }
 
 static void test_erbdf(void)

@@ -1,5 +1,7 @@
 #include "dsp/simd.h"
 
+#include <stdatomic.h>
+
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
 #define VF_HAVE_AVX2_KERNELS 1
 #include <immintrin.h>
@@ -61,13 +63,17 @@ static int detect(void)
 }
 #endif
 
-static int g_avx2 = -1;
+static atomic_int g_avx2 = -1;
 
 int vf_simd_avx2(void)
 {
 #ifdef VF_HAVE_AVX2_KERNELS
-    if (g_avx2 < 0) g_avx2 = detect();
-    return g_avx2;
+    int v = atomic_load_explicit(&g_avx2, memory_order_relaxed);
+    if (v < 0) {
+        v = detect();
+        atomic_store_explicit(&g_avx2, v, memory_order_relaxed);
+    }
+    return v;
 #else
     return 0;
 #endif

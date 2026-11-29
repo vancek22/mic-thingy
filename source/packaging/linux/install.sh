@@ -19,7 +19,7 @@ uninstall=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --exe) [ $# -ge 2 ] || { echo "--exe needs a path" >&2; exit 2; }
-               exe=$(realpath "$2"); shift ;;
+               exe=$(realpath -- "$2"); shift ;;
         --autostart) autostart=1 ;;
         --uninstall) uninstall=1 ;;
         -h|--help) sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
@@ -50,6 +50,10 @@ fi
 
 [ -x "$exe" ] || { echo "binary not found: $exe (build first, or pass --exe PATH)" >&2; exit 1; }
 case "$exe" in *[\"\\\`$%]*) echo "path contains characters not allowed in a .desktop Exec line" >&2; exit 1 ;; esac
+if [ "$(printf '%s' "$exe" | wc -l)" -ne 0 ] || printf '%s' "$exe" | LC_ALL=C grep -q '[[:cntrl:]]'; then
+    echo "path contains control characters not allowed in a .desktop Exec line" >&2
+    exit 1
+fi
 
 install_desktop() {  # $1 = destination, $2 = args, $3 = extra lines
     mkdir -p "$(dirname "$1")"

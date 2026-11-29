@@ -20,7 +20,7 @@ int vf_console_getkey(void)
     if (c == 0 || c == 0xE0) { _getch(); return -1; }   /* swallow special keys */
     return c;
 }
-void vf_sleep_ms(int ms) { Sleep((DWORD)ms); }
+void vf_sleep_ms(int ms) { if (ms <= 0) return; Sleep((DWORD)ms); }
 double vf_now_s(void)
 {
     LARGE_INTEGER f, c;
@@ -30,6 +30,7 @@ double vf_now_s(void)
 }
 
 #else
+#include <errno.h>
 #include <termios.h>
 #include <unistd.h>
 #include <time.h>
@@ -59,8 +60,9 @@ int vf_console_getkey(void)
 }
 void vf_sleep_ms(int ms)
 {
+    if (ms <= 0) return;
     struct timespec ts = { ms / 1000, (long)(ms % 1000) * 1000000L };
-    nanosleep(&ts, NULL);
+    while (nanosleep(&ts, &ts) == -1 && errno == EINTR) {}
 }
 double vf_now_s(void)
 {

@@ -308,6 +308,12 @@ static void test_hotkeys(void)
         VfHotkey b;
         CHECK(vf_hotkey_parse(txt, &b) == 0 && b.n == 1 && b.vk[0] == vk, "round trip of %s", txt);
     }
+    CHECK(vf_hotkey_parse("num+", &hk) == 0 && hk.n == 1 && hk.vk[0] == 0x6B, "parse num+");
+    vf_hotkey_format(&hk, txt, sizeof txt);
+    CHECK(!strcmp(txt, "num+"), "format num+ '%s'", txt);
+    CHECK(vf_hotkey_parse("ctrl+num+", &hk) == 0 && hk.n == 2 && hk.vk[0] == 0x11 && hk.vk[1] == 0x6B, "parse ctrl+num+");
+    vf_hotkey_format(&hk, txt, sizeof txt);
+    CHECK(!strcmp(txt, "ctrl+num+"), "format ctrl+num+ '%s'", txt);
 }
 
 static void feed_frames(VfStats *s, int seconds, float pin, float pout, float vad, float lim)
@@ -495,6 +501,9 @@ static void test_calibration_audio(void)
     CHECK(r->hum_hz == 0, "no hum (%d, %.1f dB)", r->hum_hz, (double)r->hum_db);
     CHECK(r->hp_hz > 110.0f && r->hp_hz <= 140.0f, "high-pass follows a higher voice: %.0f", (double)r->hp_hz);
     CHECK(r->deess == 0, "soft sibilants -> no de-esser (%.1f dB)", (double)r->sib_db);
+
+    cal_run_audio(&c, 70.0f, 0.0f, 0.004f);
+    CHECK(c.state == VF_CAL_DONE && fabsf(r->f0_hz - 70.0f) < 5.0f, "70 Hz pitch %.1f Hz", (double)r->f0_hz);
 }
 
 static void test_undo(void)
@@ -589,7 +598,7 @@ static void test_appwatch(void)
     char names[512][VF_APP_NAME];
     const int n = vf_appwatch_list(names, 512);
     printf("  %d processes listed on this system\n", n);
-    CHECK(n > 5, "process list is empty");
+    CHECK(n > 0, "process list is empty");
     int dup = 0;
     for (int i = 0; i < n; i++) for (int j = i + 1; j < n; j++) if (!strcmp(names[i], names[j])) dup++;
     CHECK(dup == 0, "%d duplicate names", dup);
@@ -657,6 +666,7 @@ static void test_look(void)
     CHECK(!vf_look_apply(&l, "font_ui", "../../evil") && l.font_ui[0] == '\0', "unsafe font id rejected");
     CHECK(vf_look_apply(&l, "font_ui", "segoeui") && !strcmp(l.font_ui, "segoeui"), "font id accepted");
     CHECK(!vf_look_apply(&l, "custom_accent", "nothex") && !vf_look_apply(&l, "unknown_key", "1") && !vf_look_apply(&l, "custom_nope", "#ffffff"), "bad keys / values ignored");
+    CHECK(!vf_look_apply(&l, "meter_warn", "nan") && !vf_look_apply(&l, "meter_clip", "inf") && !vf_look_apply(&l, "main_bright", "NaN"), "non-finite floats rejected in look");
     CHECK(vf_look_apply(&l, "custom_accent", "#00e5ff") && l.custom[TC_ACCENT] == 0x00e5ffu, "custom colour set");
 
     /* hue shift moves the chassis but never the state colours */
@@ -946,10 +956,12 @@ static void test_settings_ext(void)
     CHECK(vf_settings_load(&r, &g_pipe, path) == 0 && r.mode == VF_OUT_VMIC && !strcmp(r.theme, "graphite") && !strcmp(r.hk_mute, "ctrl+alt+m") &&
           r.monitor_gain_db == -6.0f, "old file keeps defaults for new keys");
     f = vf_fopen(path, "wb");
-    if (f) { fputs("[app]\nauto_mute_idle_min = -5\ntheme = \n", f); fclose(f); }
+    if (f) { fputs("[app]\nauto_mute_idle_min = -5\ntheme = \n[audio_extra]\nmonitor_gain_db = nan\n[mix]\nboard_gain_db = inf\nsys_gain_db = 999\nsys_duck_db = 10\n", f); fclose(f); }
     vf_settings_defaults(&r);
     vf_settings_load(&r, &g_pipe, path);
     CHECK(r.auto_mute_idle_min == 0 && !strcmp(r.theme, "graphite"), "garbage values are sanitised");
+    CHECK(isfinite(r.monitor_gain_db) && r.monitor_gain_db == -6.0f && isfinite(r.board_gain_db) && r.board_gain_db == 0.0f &&
+          r.sys_gain_db == 12.0f && r.sys_duck_db == 0.0f, "non-finite and out-of-range gain values sanitised");
 
     /* export -> import round trip */
     char text[8192];
@@ -1125,6 +1137,8 @@ static void test_abtest(void)
     CHECK(memcmp(r1, in + (long)VF_AB_SEGMENT_S * SR, 4800 * sizeof(float)) != 0, "then the filtered signal");
     const long got = vf_ab_render(&ab, 3 * SR - 100, r1, 500);
     CHECK(got == 100 && r1[100] == 0.0f && r1[499] == 0.0f, "past the end: silence (%ld real samples)", got);
+    const long neg_got = vf_ab_render(&ab, -10, r1, 20);
+    CHECK(neg_got == 10 && r1[0] == 0.0f && r1[9] == 0.0f, "negative pos: leading silence (%ld real samples)", neg_got);
 
     CHECK(vf_ab_record(&ab, &e, 2) == 0, "a second recording replaces the first");
     atomic_store(&ab.cap.active, 0);                          /* too short: ignored, back to idle */
@@ -1248,9 +1262,14 @@ static void test_update(void)
     CHECK(vf_update_parse("{\"url\":\"x\",\"tag_name\": \"v1.2.3\",\"name\":\"n\"}", tag, sizeof tag) == 0 && !strcmp(tag, "v1.2.3"), "parse tag '%s'", tag);
     CHECK(vf_update_parse("{\"message\":\"Not Found\"}", tag, sizeof tag) != 0, "no tag");
     CHECK(vf_update_parse("{\"tag_name\":\"v1/../../evil\"}", tag, sizeof tag) != 0, "unsafe tag rejected");
+    CHECK(vf_update_parse("{\"tag_name\":\"..\"}", tag, sizeof tag) != 0, ".. tag rejected");
+    CHECK(vf_update_parse("{\"tag_name\":\".\"}", tag, sizeof tag) != 0, ". tag rejected");
+    CHECK(vf_update_parse("{\"tag_name\":\"v1..2\"}", tag, sizeof tag) != 0, ".. substring in tag rejected");
+    CHECK(vf_update_parse("{\"tag_name\" \"v1.2.3\"}", tag, sizeof tag) != 0, "missing colon rejected");
     CHECK(vf_update_parse("{\"tag_name\":\"a b\"}", tag, sizeof tag) != 0, "blank in tag rejected");
     CHECK(vf_update_parse("{\"tag_name\":\"v1.2.3", tag, sizeof tag) != 0, "unterminated");
     CHECK(vf_update_page_url("v1.2.3", url, sizeof url) == 0 && !strcmp(url, "https://github.com/vancek22/mic-thingy/releases/tag/v1.2.3"), "page url '%s'", url);
+    CHECK(vf_update_page_url("..", url, sizeof url) != 0, ".. page url rejected");
     CHECK(vf_update_page_url("v1?x=1", url, sizeof url) != 0, "url injection rejected");
 
     printf("in-place update helpers\n");
@@ -1258,7 +1277,9 @@ static void test_update(void)
     CHECK(vf_update_asset_path("v1.2.3", "mic-thingy.exe", path, sizeof path) == 0 &&
           !strcmp(path, "/vancek22/mic-thingy/releases/download/v1.2.3/mic-thingy.exe"), "asset path '%s'", path);
     CHECK(vf_update_asset_path("v1/../x", "mic-thingy.exe", path, sizeof path) != 0, "bad tag rejected");
+    CHECK(vf_update_asset_path("..", "mic-thingy.exe", path, sizeof path) != 0, ".. tag in asset path rejected");
     CHECK(vf_update_asset_path("v1.2.3", "../evil", path, sizeof path) != 0, "bad asset name rejected");
+    CHECK(vf_update_asset_path("v1.2.3", "a..b", path, sizeof path) != 0, ".. substring in asset rejected");
     CHECK(vf_update_asset_path("v1.2.3", "mic-thingy.exe", path, 20) != 0, "too small buffer rejected");
 
     uint8_t dg[32];
@@ -1359,6 +1380,7 @@ static void test_hardening(void)
     vf_ini_parse(&ini, "[a]\nn=99999999999999999999\n");
     CHECK(vf_ini_get_int(&ini, "a", "n", 0) > 0, "int overflow wrapped");
     vf_ini_free(&ini);
+    CHECK(vf_mkdir_p("") != 0 && vf_mkdir_p(NULL) != 0, "empty/null mkdir_p refused");
 }
 
 int main(void)

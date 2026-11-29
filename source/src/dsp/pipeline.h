@@ -27,6 +27,7 @@ typedef struct Pipeline {
      * `applied` once per frame and calls fx->set_param() only on change. */
     _Atomic float params[VF_MAX_FX][VF_MAX_PARAMS];
     float applied[VF_MAX_FX][VF_MAX_PARAMS];      /* audio thread only */
+    int was_bypassed[VF_MAX_FX];                  /* audio thread: previous bypass state */
 
     /* Meters, written by the audio thread, read (relaxed) by the UI. */
     _Atomic float peak_in, peak_out, vad, gate_gain, comp_gr_db;

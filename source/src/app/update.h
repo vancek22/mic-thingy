@@ -29,7 +29,7 @@ enum {
 typedef struct VfUpdate {
     _Atomic int state;
     char tag[40];                     /* newest release tag; valid once state is UP_TO_DATE / NEWER and after */
-    _Atomic long got, total;          /* bytes of the program file so far / expected (0 = unknown) */
+    _Atomic long long got, total;     /* bytes of the program file so far / expected (0 = unknown) */
     VfThread th;
 } VfUpdate;
 

@@ -74,9 +74,14 @@ static float frame_f0(const float *x, int n)
     int best = 0;
     double bv = 0;
     for (int lag = 120; lag <= 686; lag++) {                   /* 400 .. 70 Hz at 48 kHz */
-        double s = 0, e1 = 0;
-        for (int i = 0; i + lag < n; i += 2) { s += (double)x[i] * x[i + lag]; e1 += (double)x[i + lag] * x[i + lag]; }
-        const double r = s / sqrt(e0 * 0.5 * e1 + 1e-12);
+        double s = 0, e0_sub = 0, e1 = 0;
+        for (int i = 0; i + lag < n; i += 2) {
+            const double a = x[i], b = x[i + lag];
+            s += a * b;
+            e0_sub += a * a;
+            e1 += b * b;
+        }
+        const double r = s / sqrt(e0_sub * e1 + 1e-12);
         if (r > bv) { bv = r; best = lag; }
     }
     return bv > 0.6 ? (float)(SR / best) : 0.0f;
@@ -162,7 +167,7 @@ static void analyse_audio(VfCalibrate *c, VfCalResult *r)
         const double s = c->speech_psd[k] / c->n_speech_fr - c->noise_psd[k] / c->n_noise_fr;
         sp[k] = s > c->speech_psd[k] / c->n_speech_fr * 0.01 ? s : c->speech_psd[k] / c->n_speech_fr * 0.01;
     }
-    const double ref = band_mean(sp, 300, 1000);
+    const double ref = band_mean(sp, 300, 1000) + 1e-30;
     r->low_db = db10(band_mean(sp, 100, 250) / ref);
     r->mid_db = db10(band_mean(sp, 2000, 4000) / ref);
     r->high_db = db10(band_mean(sp, 5000, 8000) / ref);

@@ -1,5 +1,6 @@
 #include "app/settings.h"
 
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #include "app/i18n.h"
@@ -171,6 +172,14 @@ void vf_fx_reset(Pipeline *p)
 
 /* ------------------------------------------------------------ settings file */
 
+static float clamp_finite(double v, float lo, float hi, float def)
+{
+    if (!isfinite(v)) return def;
+    const float f = (float)v;
+    if (!isfinite(f)) return def;
+    return f < lo ? lo : f > hi ? hi : f;
+}
+
 int vf_settings_load(VfSettings *s, Pipeline *p, const char *path)
 {
     VfIni ini;
@@ -186,7 +195,7 @@ int vf_settings_load(VfSettings *s, Pipeline *p, const char *path)
     if (pr) copy(s->preset, sizeof s->preset, vf_preset_key(pr));   /* old files stored Polish names */
     const char *lang = vf_ini_get(&ini, "app", "language");
     if (lang) copy(s->language, sizeof s->language, lang);
-    s->monitor_gain_db = (float)vf_ini_get_double(&ini, "audio_extra", "monitor_gain_db", s->monitor_gain_db);
+    s->monitor_gain_db = clamp_finite(vf_ini_get_double(&ini, "audio_extra", "monitor_gain_db", s->monitor_gain_db), -40.0f, 12.0f, s->monitor_gain_db);
     s->monitor_raw = vf_ini_get_int(&ini, "audio_extra", "monitor_raw", s->monitor_raw) != 0;
     copy(s->theme, sizeof s->theme, vf_ini_get(&ini, "app", "theme"));
     if (!s->theme[0]) snprintf(s->theme, sizeof s->theme, "graphite");
@@ -203,9 +212,9 @@ int vf_settings_load(VfSettings *s, Pipeline *p, const char *path)
     s->auto_mute_lock = vf_ini_get_int(&ini, "app", "auto_mute_lock", s->auto_mute_lock) != 0;
     s->auto_mute_idle_min = vf_ini_get_int(&ini, "app", "auto_mute_idle_min", s->auto_mute_idle_min);
     if (s->auto_mute_idle_min < 0 || s->auto_mute_idle_min > 600) s->auto_mute_idle_min = 0;
-    s->board_gain_db = (float)vf_ini_get_double(&ini, "mix", "board_gain_db", s->board_gain_db);
-    s->sys_gain_db = (float)vf_ini_get_double(&ini, "mix", "sys_gain_db", s->sys_gain_db);
-    s->sys_duck_db = (float)vf_ini_get_double(&ini, "mix", "sys_duck_db", s->sys_duck_db);
+    s->board_gain_db = clamp_finite(vf_ini_get_double(&ini, "mix", "board_gain_db", s->board_gain_db), -40.0f, 12.0f, s->board_gain_db);
+    s->sys_gain_db = clamp_finite(vf_ini_get_double(&ini, "mix", "sys_gain_db", s->sys_gain_db), -40.0f, 12.0f, s->sys_gain_db);
+    s->sys_duck_db = clamp_finite(vf_ini_get_double(&ini, "mix", "sys_duck_db", s->sys_duck_db), -40.0f, 0.0f, s->sys_duck_db);
     s->sys_enabled = vf_ini_get_int(&ini, "mix", "sys_enabled", s->sys_enabled) != 0;
     copy(s->sys_device, sizeof s->sys_device, vf_ini_get(&ini, "mix", "sys_device"));
     char key[16];
@@ -254,15 +263,18 @@ static void oneline(char *s)
 int vf_settings_save(const VfSettings *s_in, const Pipeline *p, const char *path)
 {
     VfSettings clean = *s_in;
+    if (clean.n_apps < 0) clean.n_apps = 0;
+    if (clean.n_apps > VF_MAX_APP_RULES) clean.n_apps = VF_MAX_APP_RULES;
     const VfSettings *s = &clean;
     oneline(clean.input); oneline(clean.output); oneline(clean.monitor); oneline(clean.sys_device);
     oneline(clean.preset); oneline(clean.language); oneline(clean.theme);
     oneline(clean.look.font_ui); oneline(clean.look.font_lcd); oneline(clean.look.hidden);
+    oneline(clean.look.layout); oneline(clean.look.preset);
     for (int i = 0; i < 8; i++) { oneline(clean.board_path[i]); oneline(clean.hk_board[i]); }
     oneline(clean.hk_mute); oneline(clean.hk_ptt); oneline(clean.hk_bypass);
     for (int i = 0; i < clean.n_apps; i++) { oneline(clean.apps[i].exe); oneline(clean.apps[i].preset); }
     char tmp[VF_PATH_MAX + 8];
-    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    if ((size_t)snprintf(tmp, sizeof tmp, "%s.tmp", path) >= sizeof tmp) return -1;
     FILE *f = vf_fopen(tmp, "wb");
     if (!f) return -1;
     fprintf(f, "; mic thingy settings - written automatically, safe to edit while the app is closed\n"
@@ -284,8 +296,10 @@ int vf_settings_save(const VfSettings *s_in, const Pipeline *p, const char *path
     fprintf(f, "\n[apps]\nenabled = %d\n", s->apps_enabled);
     for (int i = 0; i < s->n_apps; i++) fprintf(f, "rule%d = %s|%s\n", i + 1, s->apps[i].exe, s->apps[i].preset);
     if (p) vf_fx_write_ini(f, p);
-    if (fclose(f) != 0) { vf_remove(tmp); return -1; }
-    return vf_replace_file(tmp, path);
+    const int werr = ferror(f);
+    if (fclose(f) != 0 || werr) { vf_remove(tmp); return -1; }
+    if (vf_replace_file(tmp, path) != 0) { vf_remove(tmp); return -1; }
+    return 0;
 }
 
 /* ------------------------------------------------------------ presets */
@@ -412,13 +426,15 @@ int vf_preset_save(const Pipeline *p, const char *name)
     char safe[64], path[VF_PATH_MAX], tmp[VF_PATH_MAX + 8];
     if (vf_preset_sanitize(name, safe, sizeof safe) || vf_preset_is_builtin(safe)) return -1;
     if (preset_path(safe, path, sizeof path)) return -1;
-    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    if ((size_t)snprintf(tmp, sizeof tmp, "%s.tmp", path) >= sizeof tmp) return -1;
     FILE *f = vf_fopen(tmp, "wb");
     if (!f) return -1;
     fprintf(f, "; mic thingy preset \"%s\"\n", safe);
     vf_fx_write_ini(f, p);
-    if (fclose(f) != 0) { vf_remove(tmp); return -1; }
-    return vf_replace_file(tmp, path);
+    const int werr = ferror(f);
+    if (fclose(f) != 0 || werr) { vf_remove(tmp); return -1; }
+    if (vf_replace_file(tmp, path) != 0) { vf_remove(tmp); return -1; }
+    return 0;
 }
 
 int vf_preset_delete(const char *name)

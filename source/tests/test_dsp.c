@@ -17,6 +17,11 @@
 #include "dsp/fx_gate.h"
 #include "dsp/fx_highpass.h"
 #include "dsp/fx_limiter.h"
+#include "dsp/fx_nn.h"
+#include "dsp/fx_aec.h"
+#include "dsp/biquad.h"
+#include "dsp/anc.h"
+#include "dsp/spectrum.h"
 #include "dsp/minphase.h"
 #include "util/cmdline.h"
 
@@ -820,6 +825,232 @@ static void test_settings_presets(void)
     }
 }
 
+typedef struct {
+    float val;
+    int inject_nan;
+} MockMixCtx;
+
+static void mock_mix_read(void *ctx, float *dst, int n)
+{
+    MockMixCtx *m = (MockMixCtx *)ctx;
+    for (int i = 0; i < n; i++) dst[i] = m->val;
+    if (m->inject_nan && n >= 3) { dst[0] = NAN; dst[1] = INFINITY; dst[2] = -INFINITY; }
+}
+
+typedef struct {
+    int resets;
+} MockFxState;
+
+static int mock_fx_init(Fx *fx, int sr) { (void)sr; fx->state = calloc(1, sizeof(MockFxState)); return fx->state ? 0 : -1; }
+static void mock_fx_process(Fx *fx, float *buf, int n, FxFrameCtx *ctx) { (void)fx; (void)buf; (void)n; (void)ctx; }
+static void mock_fx_reset(Fx *fx) { if (fx->state) ((MockFxState *)fx->state)->resets++; }
+static void mock_fx_destroy(Fx *fx) { free(fx->state); fx->state = NULL; }
+
+static void test_regressions(void)
+{
+    printf("regressions (NaN/Inf, mute ducking, bypass reset, bounds)\n");
+
+    /* 1. Pipeline NaN/Inf resilience + mute-no-ducking + per-sample ducking ramp */
+    {
+        static Chain c;
+        static Pipeline p;
+        pipeline_init(&p);
+        chain_build(&c, &p);
+        pipeline_start(&p, SR);
+        MockMixCtx mc = { 0.5f, 0 };
+        MixSource mix = { mock_mix_read, &mc, 0, 0, 0, 0 };
+        CHECK(pipeline_add_mix(&p, &mix) == 0, "add mix");
+        atomic_store(&mix.duck, 0.25f);
+        atomic_store(&mix.gain, 1.0f);
+
+        /* NaN / Inf in voice and mix, active and bypass_all */
+        mc.inject_nan = 1;
+        for (int pass = 0; pass < 2; pass++) {
+            atomic_store(&p.bypass_all, pass);
+            float b[VF_FRAME_SIZE];
+            for (int i = 0; i < VF_FRAME_SIZE; i++) b[i] = 0.1f;
+            b[0] = NAN; b[10] = INFINITY; b[20] = -INFINITY;
+            pipeline_process(&p, b);
+            int ok = isfinite(atomic_load(&mix.level));
+            for (int i = 0; i < VF_FRAME_SIZE; i++) if (!isfinite(b[i]) || fabsf(b[i]) > 1.0f) ok = 0;
+            CHECK(ok, "NaN/Inf leaked in pipeline (pass %d)", pass);
+        }
+        atomic_store(&p.bypass_all, 0);
+        mc.inject_nan = 0;
+
+        /* Limiter directly with NaN/Inf */
+        Fx lim; fx_limiter_make(&lim); start(&lim);
+        FxFrameCtx lctx = { 0 };
+        float lb[VF_FRAME_SIZE];
+        for (int i = 0; i < VF_FRAME_SIZE; i++) lb[i] = 0.2f;
+        lb[5] = NAN; lb[6] = INFINITY; lb[7] = -INFINITY;
+        lim.process(&lim, lb, VF_FRAME_SIZE, &lctx);
+        int lok = 1;
+        for (int i = 0; i < VF_FRAME_SIZE; i++) if (!isfinite(lb[i]) || fabsf(lb[i]) > 1.0f) lok = 0;
+        CHECK(lok, "limiter NaN/Inf resilience");
+        lim.destroy(&lim);
+
+        /* Mute-no-ducking: speech sets vad_valid=1, vad_prob > 0.5, ducks unmuted, recovers when muted */
+        static float sp[SR * 2];
+        speechish(sp, SR * 2);
+        mc.val = 0.4f;
+        for (long off = 0; off + VF_FRAME_SIZE <= SR; off += VF_FRAME_SIZE) {
+            float b[VF_FRAME_SIZE];
+            memcpy(b, sp + off, sizeof b);
+            pipeline_process(&p, b);
+        }
+        CHECK(mix.duck_state < 0.6f, "mix did not duck on voice (duck_state=%.3f)", (double)mix.duck_state);
+        pipeline_set_mute(&p, 1);
+        for (long off = 0; off + VF_FRAME_SIZE <= SR; off += VF_FRAME_SIZE) {
+            float b[VF_FRAME_SIZE];
+            memcpy(b, sp + off, sizeof b);
+            pipeline_process(&p, b);
+        }
+        CHECK(mix.duck_state > 0.9f, "mix stayed ducked while muted (duck_state=%.3f)", (double)mix.duck_state);
+
+        /* Per-sample ducking ramp: bypass effects, switch from silent mic -> loud mic so ducking transitions smoothly */
+        pipeline_set_mute(&p, 0);
+        for (int i = 0; i < p.count; i++) pipeline_set_bypass(&p, i, 1);
+        float z[VF_FRAME_SIZE] = { 0 };
+        for (int f = 0; f < 20; f++) { memset(z, 0, sizeof z); pipeline_process(&p, z); }
+        float step[VF_FRAME_SIZE];
+        for (int i = 0; i < VF_FRAME_SIZE; i++) step[i] = 0.0f;
+        /* Set peak_of(buf) > 0.01f only via an impulse at index 0? Wait: peak_of triggers voice,
+         * so put tiny 0.02f DC or check step in mix output after voice detected!
+         * Actually with mute=0 and all fx bypassed, voice = peak_of(buf) > 0.01f.
+         * Use a small 0.02f constant on buf and check adjacent samples don't jump at sample 0. */
+        const float prev_last = z[VF_FRAME_SIZE - 1];
+        for (int i = 0; i < VF_FRAME_SIZE; i++) step[i] = 0.02f;
+        pipeline_process(&p, step);
+        const float jump0 = fabsf((step[0] - 0.02f) - prev_last);
+        const float jump_end = fabsf((step[VF_FRAME_SIZE - 1] - 0.02f) - prev_last);
+        CHECK(jump0 < 0.01f && jump_end > 0.05f, "mix ducking not ramped per-sample (jump0=%.4f end=%.4f)",
+              (double)jump0, (double)jump_end);
+
+        /* Parameter bounds */
+        CHECK(pipeline_get_param(&p, -1, 0) == 0.0f && pipeline_get_param(&p, 99, 0) == 0.0f &&
+              pipeline_get_param(&p, 0, 99) == 0.0f, "pipeline_get_param out-of-bounds");
+        for (int i = 0; i < p.count; i++) {
+            p.fx[i]->set_param(p.fx[i], -1, 0.0f);
+            p.fx[i]->set_param(p.fx[i], 99, 0.0f);
+        }
+        pipeline_stop(&p);
+    }
+
+    /* 2. Bypass 1->0 reset callback + fx_nn tail cleared + fx_aec sink flush */
+    {
+        Pipeline p;
+        pipeline_init(&p);
+        Fx mock = { 0 };
+        mock.name = "mock";
+        mock.init = mock_fx_init;
+        mock.process = mock_fx_process;
+        mock.reset = mock_fx_reset;
+        mock.destroy = mock_fx_destroy;
+        atomic_init(&mock.bypass, 1);
+
+        Fx nn;
+        fx_nn_make(&nn);
+        atomic_init(&nn.bypass, 0);
+
+        Fx aec;
+        fx_aec_make(&aec);
+
+        pipeline_add(&p, &mock);
+        pipeline_add(&p, &nn);
+        pipeline_add(&p, &aec);
+        CHECK(pipeline_start(&p, SR) == 0, "bypass-reset pipeline_start");
+
+        static VfSink ref;
+        vf_sink_init(&ref, 480);
+        fx_aec_attach(&aec, &ref);
+        float ref_data[VF_FRAME_SIZE * 2];
+        for (int i = 0; i < VF_FRAME_SIZE * 2; i++) ref_data[i] = 0.25f;
+        vf_sink_write(&ref, ref_data, VF_FRAME_SIZE * 2);
+
+        MockFxState *ms = (MockFxState *)mock.state;
+        float buf[VF_FRAME_SIZE];
+        for (int f = 0; f < 5; f++) {
+            for (int i = 0; i < VF_FRAME_SIZE; i++) buf[i] = 0.4f * sinf(2.0f * (float)PI * 440.0f * i / SR);
+            pipeline_process(&p, buf);
+        }
+        CHECK(ms->resets == 0, "mock reset called while bypassed (%d)", ms->resets);
+
+        /* Un-bypass mock (1 -> 0) and bypass nn (0 -> 1) */
+        pipeline_set_bypass(&p, 0, 0);
+        pipeline_set_bypass(&p, 1, 1);
+        memset(buf, 0, sizeof buf);
+        pipeline_process(&p, buf);
+        CHECK(ms->resets == 1, "mock reset not called on 1->0 (%d)", ms->resets);
+
+        /* Active 0 -> 0 must not re-trigger */
+        memset(buf, 0, sizeof buf);
+        pipeline_process(&p, buf);
+        CHECK(ms->resets == 1, "mock reset called on 0->0 (%d)", ms->resets);
+
+        /* Un-bypass nn (1 -> 0): stale OLA/prev must be zeroed */
+        pipeline_set_bypass(&p, 1, 0);
+        memset(buf, 0, sizeof buf);
+        pipeline_process(&p, buf);
+        float nn_pk = 0.0f;
+        for (int i = 0; i < VF_FRAME_SIZE; i++) if (fabsf(buf[i]) > nn_pk) nn_pk = fabsf(buf[i]);
+        CHECK(nn_pk < 1e-6f, "fx_nn leaked pre-bypass audio after 1->0 reset (peak %g)", (double)nn_pk);
+
+        /* Un-bypass aec (1 -> 0): sink flush flag must be set / processed */
+        pipeline_set_bypass(&p, 2, 0);
+        memset(buf, 0, sizeof buf);
+        pipeline_process(&p, buf);
+        CHECK(ref.primed == 0, "fx_aec reset did not flush ref sink");
+
+        /* bypass_all 1 -> 0 also triggers reset */
+        atomic_store(&p.bypass_all, 1);
+        memset(buf, 0, sizeof buf);
+        pipeline_process(&p, buf);
+        atomic_store(&p.bypass_all, 0);
+        memset(buf, 0, sizeof buf);
+        pipeline_process(&p, buf);
+        CHECK(ms->resets == 2, "bypass_all 1->0 did not trigger reset (%d)", ms->resets);
+
+        vf_sink_free(&ref);
+        pipeline_stop(&p);
+    }
+
+    /* 3. RNNoise mode switching + low-level DSP guards */
+    {
+        Fx rn; fx_rnnoise_make(&rn); start(&rn);
+        FxFrameCtx ctx = { 0 };
+        float b[VF_FRAME_SIZE];
+        for (int i = 0; i < VF_FRAME_SIZE; i++) b[i] = 0.2f * sinf(0.1f * i);
+        rn.process(&rn, b, VF_FRAME_SIZE, &ctx);
+        rn.set_param(&rn, RNNOISE_PARAM_LOWLAT, 1.0f);
+        memset(b, 0, sizeof b);
+        rn.process(&rn, b, VF_FRAME_SIZE, &ctx);
+        float pk = 0.0f;
+        for (int i = 0; i < VF_FRAME_SIZE; i++) if (fabsf(b[i]) > pk) pk = fabsf(b[i]);
+        CHECK(pk < 1e-6f, "rnnoise mode switch leaked stale state (peak %g)", (double)pk);
+        rn.destroy(&rn);
+
+        Biquad bq;
+        biquad_highpass(&bq, 0.0f, 100.0f, 0.7f);
+        CHECK(isfinite(bq.b0) && bq.b0 == 1.0f, "biquad sr=0 guard");
+        biquad_lowpass(&bq, 48000.0f, 99999.0f, 0.0f);
+        CHECK(isfinite(bq.b0), "biquad q=0 guard");
+        biquad_notch(&bq, 48000.0f, 99999.0f, 1.0f);
+        CHECK(isfinite(bq.b0) && isfinite(bq.a1), "biquad freq clamp");
+
+        float h[VF_MP_TAPS], g1 = 0.5f;
+        VfMinPhase mp; vf_minphase_init(&mp);
+        vf_minphase_design(&mp, &g1, 1, h);
+        CHECK(fabsf(h[0] - 0.5f) < 1e-6f, "minphase n_gains=1 guard");
+
+        VfSpectrum sp; vf_spec_init(&sp);
+        float sbuf[16] = { 0 };
+        vf_spec_push(&sp, sbuf, sbuf, 0);
+        vf_spec_push(&sp, sbuf, sbuf, -5);
+        vf_anc_identify(sbuf, 0, NULL, NULL, 100);
+    }
+}
+
 int main(void)
 {
     test_ini();
@@ -837,6 +1068,7 @@ int main(void)
     test_eq();
     test_limiter();
     test_pipeline();
+    test_regressions();
     printf(g_fail ? "\n%d check(s) FAILED\n" : "\nall checks passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

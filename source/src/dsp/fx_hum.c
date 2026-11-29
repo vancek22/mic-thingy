@@ -28,10 +28,13 @@ static void design(HumState *s)
 {
     for (int k = 0; k < MAX_NOTCH; k++) {
         const float f = s->freq * (float)(k + 1);
-        const float z1 = s->bq[k].z1, z2 = s->bq[k].z2;
-        if (k < s->harmonics && f < s->sr * 0.45f) biquad_notch(&s->bq[k], s->sr, f, NOTCH_Q);
-        else biquad_reset(&s->bq[k]);
-        s->bq[k].z1 = z1; s->bq[k].z2 = z2;
+        if (k < s->harmonics && f < s->sr * 0.45f) {
+            const float z1 = s->bq[k].z1, z2 = s->bq[k].z2;
+            biquad_notch(&s->bq[k], s->sr, f, NOTCH_Q);
+            s->bq[k].z1 = z1; s->bq[k].z2 = z2;
+        } else {
+            biquad_reset(&s->bq[k]);
+        }
     }
 }
 
@@ -80,11 +83,20 @@ static void hum_process(Fx *fx, float *buf, int n, FxFrameCtx *ctx)
 
 static void hum_set_param(Fx *fx, int id, float v)
 {
+    if (id < 0 || id >= (int)(sizeof k_params / sizeof k_params[0])) return;
     HumState *s = (HumState *)fx->state;
     v = vf_clampf(v, k_params[id].min, k_params[id].max);
     if (id == HUM_FREQ) { s->freq = v; design(s); }
     else if (id == HUM_HARMONICS) { s->harmonics = (int)(v + 0.5f); design(s); }
-    else if (id == HUM_AUTO) s->autodetect = v >= 0.5f;
+    else if (id == HUM_AUTO) {
+        const int on = v >= 0.5f;
+        if (on != s->autodetect) {
+            s->autodetect = on;
+            memset(s->gs1, 0, sizeof s->gs1);
+            memset(s->gs2, 0, sizeof s->gs2);
+            s->gn = 0;
+        }
+    }
 }
 
 static void hum_destroy(Fx *fx) { free(fx->state); fx->state = NULL; }

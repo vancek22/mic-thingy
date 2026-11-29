@@ -29,7 +29,11 @@ static void rec_thread(void *arg)
             want -= want % 2;
             const unsigned got = vf_ring_read(&r->ring, buf, want);
             const long fr = (long)(got / 2);
-            if (vf_wavw_write_f32(&r->wav, buf, fr) != 0) { atomic_store(&r->failed, 1); atomic_store(&r->run, 0); }
+            if (vf_wavw_write_f32(&r->wav, buf, fr) != 0) {
+                atomic_store(&r->failed, 1);
+                atomic_store(&r->run, 0);
+                break;
+            }
             atomic_fetch_add(&r->frames, fr);
             if (atomic_load(&r->frames) >= r->max_frames) atomic_store(&r->run, 0);
         } else if (!atomic_load(&r->run)) {
@@ -43,6 +47,7 @@ static void rec_thread(void *arg)
 int vf_rec_start(VfRecorder *r, Engine *e, const char *path, int max_seconds, char *path_out)
 {
     if (atomic_load(&r->run)) return -1;
+    if (r->thread.started) vf_rec_stop(r);
     if (!r->ring_ready) {
         if (vf_ring_init(&r->ring, REC_RING) != 0) return -1;
         r->ring_ready = 1;
@@ -51,7 +56,7 @@ int vf_rec_start(VfRecorder *r, Engine *e, const char *path, int max_seconds, ch
     if (path && path[0]) snprintf(r->path, sizeof r->path, "%s", path);
     else {
         char dir[VF_PATH_MAX - 128];
-        vf_documents_dir(dir, sizeof dir);
+        if (vf_documents_dir(dir, sizeof dir) != 0) return -1;
         time_t t = time(NULL);
         struct tm tmv;
 #ifdef _WIN32
@@ -65,7 +70,9 @@ int vf_rec_start(VfRecorder *r, Engine *e, const char *path, int max_seconds, ch
     }
     if (path_out) snprintf(path_out, 1024, "%s", r->path);
     if (vf_wavw_open(&r->wav, r->path, 2, VF_SAMPLE_RATE) != 0) return -1;
-    r->max_frames = (long)(max_seconds > 0 ? max_seconds : 3600) * VF_SAMPLE_RATE;
+    int secs = max_seconds > 0 ? max_seconds : 3600;
+    if (secs > 36000) secs = 36000;
+    r->max_frames = (long)secs * VF_SAMPLE_RATE;
     atomic_store(&r->frames, 0);
     atomic_store(&r->failed, 0);
     atomic_store(&r->run, 1);
@@ -85,8 +92,7 @@ int vf_rec_start(VfRecorder *r, Engine *e, const char *path, int max_seconds, ch
 int vf_rec_stop(VfRecorder *r)
 {
     if (!r->thread.started && !atomic_load(&r->run)) return -1;
-    if (r->eng) atomic_store(&r->eng->rec_ring, NULL);   /* no more producers... */
-    vf_sleep_ms(30);                                      /* ...a callback may still be inside the old pointer */
+    if (r->eng) { atomic_store(&r->eng->rec_ring, NULL); engine_quiesce(r->eng); }
     atomic_store(&r->run, 0);
     vf_thread_join(&r->thread);                           /* drains what is left */
     const int ok = vf_wavw_close(&r->wav) == 0 && !atomic_load(&r->failed);

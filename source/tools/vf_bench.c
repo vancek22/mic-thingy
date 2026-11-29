@@ -47,6 +47,10 @@ int main(int argc, char **argv)
         if (!strcmp(argv[i], "--frames") && i + 1 < argc) frames = atol(argv[++i]);
         else if (!strcmp(argv[i], "--repeat") && i + 1 < argc) repeat = atoi(argv[++i]);
     }
+    if (frames <= 0 || repeat <= 0) {
+        fprintf(stderr, "usage: vf-bench [--frames N] [--repeat R] (N > 0, R > 0)\n");
+        return 2;
+    }
     static float in[400 * VF_FRAME_SIZE];
     speechish(in, 400 * VF_FRAME_SIZE);
 
