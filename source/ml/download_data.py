@@ -25,9 +25,9 @@ import urllib.request
 import zipfile
 
 LIBRISPEECH = "https://www.openslr.org/resources/12/{}.tar.gz"                  # CC BY 4.0
-VCTK_092 = "https://datashare.ed.ac.uk/bitstream/handle/10283/3443/VCTK-Corpus-0.92.zip"  # CC BY 4.0
+VCTK_092 = "https://datashare.ed.ac.uk/download/DS_10283_3443.zip"             # CC BY 4.0 (bundle with VCTK-Corpus-0.92.zip)
 RIRS_NOISES = "https://www.openslr.org/resources/28/rirs_noises.zip"           # Apache 2.0
-DEMAND = "https://zenodo.org/records/1227121/files/{}_{}.zip?download=1"       # CC BY-SA 3.0
+DEMAND = "https://zenodo.org/api/records/1227121/files/{}_{}.zip/content"      # CC BY-SA 3.0
 DEMAND_ENVS = ["DKITCHEN", "DLIVING", "DWASHING", "NFIELD", "NPARK", "NRIVER", "OHALLWAY", "OMEETING", "OOFFICE",
                "PCAFETER", "PRESTO", "PSTATION", "SCAFE", "SPSQUARE", "STRAFFIC", "TBUS", "TCAR", "TMETRO"]
 DEMAND_VAL = {"OMEETING", "PSTATION", "TBUS"}                                 # held out for validation
@@ -67,6 +67,9 @@ def fetch(url: str, dst: str) -> str:
             return fetch(url, dst)
         raise
     with r:
+        ctype = (r.headers.get("Content-Type") or "").lower()
+        if "text/html" in ctype:
+            raise RuntimeError(f"expected archive/binary from {url}, got Content-Type: {ctype}")
         is_partial = getattr(r, "status", None) == 206 or r.getcode() == 206
         mode = "ab" if (existing > 0 and is_partial) else "wb"
         done = existing if mode == "ab" else 0
@@ -165,8 +168,17 @@ def download_vctk(root: str, keep: bool) -> None:
 
     tmpdir = os.path.join(root, "_vctk_tmp")
     shutil.rmtree(tmpdir, ignore_errors=True)
-    archive = fetch(VCTK_092, os.path.join(root, "VCTK-Corpus-0.92.zip"))
+    archive = fetch(VCTK_092, os.path.join(root, "DS_10283_3443.zip"))
     extract(archive, tmpdir, keep)
+    # DS_10283_3443.zip bundles VCTK-Corpus-0.92.zip inside; unpack any nested archive.
+    nested = [
+        os.path.join(r, fn)
+        for r, _, fs in os.walk(tmpdir)
+        for fn in fs
+        if fn.lower().endswith(".zip")
+    ]
+    for nz in nested:
+        extract(nz, tmpdir, keep=False)
 
     speech_root = _find_vctk_speech_root(tmpdir)
     speakers = sorted(
