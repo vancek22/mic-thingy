@@ -550,3 +550,10 @@ Findings (all numbers on the real floor + synthetic events):
   ERLE > 11 dB (13.3), suppressor must not lower ERLE or the near-end SDR by more than 1 dB, suppress 0 deterministic.
 - Not done: automatic AEC delay, a transient (click) guard BEFORE the nn (keys at 0.8-3 s after the start leak while the AEC is still
   converging, ~10 s here), stronger-coupling recordings, listening tests.
+
+## Releasing (draft-first)
+Always create releases as a draft so users never hit the ~2 min window before Windows/Linux binaries and `.sha256` assets finish uploading:
+```
+gh release create vX.Y.Z.W --draft --target main --title "vX.Y.Z.W" --notes "..."
+```
+`.github/workflows/release.yml` triggers on `release: created`, builds and tests Windows + Linux, attaches all 6 assets to the draft, commits `mic-thingy.exe` / `mic-thingy-linux` to `main`, and atomically publishes the draft (`gh release edit "$TAG" --draft=false`).
