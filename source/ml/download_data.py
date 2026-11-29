@@ -25,7 +25,12 @@ import urllib.request
 import zipfile
 
 LIBRISPEECH = "https://www.openslr.org/resources/12/{}.tar.gz"                  # CC BY 4.0
-VCTK_092 = "https://datashare.ed.ac.uk/download/DS_10283_3443.zip"             # CC BY 4.0 (bundle with VCTK-Corpus-0.92.zip)
+# Official Microsoft DNS4 public Azure CDN mirror of VCTK 48 kHz (never blocks Colab/Kaggle cloud IPs)
+VCTK_DNS4 = (
+    "https://dns4public.blob.core.windows.net/dns4archive/datasets_fullband/"
+    "clean_fullband/datasets_fullband.clean_fullband.vctk_wav48_silence_trimmed_{:03d}.tar.bz2"
+)
+VCTK_DNS4_SHARDS = 5
 RIRS_NOISES = "https://www.openslr.org/resources/28/rirs_noises.zip"           # Apache 2.0
 DEMAND = "https://zenodo.org/api/records/1227121/files/{}_{}.zip/content"      # CC BY-SA 3.0
 DEMAND_ENVS = ["DKITCHEN", "DLIVING", "DWASHING", "NFIELD", "NPARK", "NRIVER", "OHALLWAY", "OMEETING", "OOFFICE",
@@ -143,8 +148,8 @@ def _dir_has_audio(path: str) -> bool:
 
 
 def _find_vctk_speech_root(tmpdir: str) -> str:
-    """Locate the directory containing per-speaker folders inside extracted VCTK 0.92."""
-    for preferred in ("wav48_silence_trimmed", "wav48"):
+    """Locate the directory containing per-speaker folders inside extracted VCTK."""
+    for preferred in ("vctk_wav48_silence_trimmed", "wav48_silence_trimmed", "wav48"):
         for r, dirs, _ in os.walk(tmpdir):
             if preferred in dirs:
                 cand = os.path.join(r, preferred)
@@ -158,27 +163,26 @@ def _find_vctk_speech_root(tmpdir: str) -> str:
 
 
 def download_vctk(root: str, keep: bool) -> None:
-    """Download VCTK 0.92 and deterministically split speakers into vctk_train/ and vctk_val/."""
+    """Download VCTK 48 kHz (DNS4 Azure CDN shards) and split speakers into vctk_train/ and vctk_val/."""
     train_dir = os.path.join(root, "vctk_train")
     val_dir = os.path.join(root, "vctk_val")
     if (os.path.isdir(train_dir) and os.path.isdir(val_dir)
             and any(os.scandir(train_dir)) and any(os.scandir(val_dir))):
-        print("VCTK 0.92: present (vctk_train / vctk_val)")
+        print("VCTK 48 kHz: present (vctk_train / vctk_val)")
         return
 
     tmpdir = os.path.join(root, "_vctk_tmp")
-    shutil.rmtree(tmpdir, ignore_errors=True)
-    archive = fetch(VCTK_092, os.path.join(root, "DS_10283_3443.zip"))
-    extract(archive, tmpdir, keep)
-    # DS_10283_3443.zip bundles VCTK-Corpus-0.92.zip inside; unpack any nested archive.
-    nested = [
-        os.path.join(r, fn)
-        for r, _, fs in os.walk(tmpdir)
-        for fn in fs
-        if fn.lower().endswith(".zip")
-    ]
-    for nz in nested:
-        extract(nz, tmpdir, keep=False)
+    os.makedirs(tmpdir, exist_ok=True)
+    for i in range(VCTK_DNS4_SHARDS):
+        marker = os.path.join(tmpdir, f".shard_{i:03d}.done")
+        if os.path.exists(marker):
+            print(f"VCTK shard {i + 1}/{VCTK_DNS4_SHARDS}: already extracted")
+            continue
+        url = VCTK_DNS4.format(i)
+        archive = fetch(url, os.path.join(root, f"vctk_48k_{i:03d}.tar.bz2"))
+        extract(archive, tmpdir, keep)
+        with open(marker, "w", encoding="utf-8") as mf:
+            mf.write("ok\n")
 
     speech_root = _find_vctk_speech_root(tmpdir)
     speakers = sorted(
