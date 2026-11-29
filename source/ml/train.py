@@ -8,6 +8,7 @@ validation SI-SDR), val/ (the fixed validation mixtures) and examples/ (before/a
 from __future__ import annotations
 
 import argparse
+import contextlib
 import csv
 import math
 import os
@@ -40,6 +41,55 @@ def lr_lambda(step: int, total: int, warmup: float) -> float:
         return (step + 1) / w
     p = (step - w) / max(1, total - w)
     return 0.02 + 0.98 * 0.5 * (1 + math.cos(math.pi * min(1.0, p)))
+
+
+class ModelEma:
+    """Exponential moving average of model parameters (buffers copied directly)."""
+
+    def __init__(self, model: torch.nn.Module, decay: float):
+        self.decay = float(decay)
+        raw = getattr(model, "_orig_mod", model)
+        self.param_keys = {k for k, _ in raw.named_parameters()}
+        self.shadow = {k: v.detach().clone() for k, v in raw.state_dict().items()}
+
+    @torch.no_grad()
+    def update(self, model: torch.nn.Module) -> None:
+        raw = getattr(model, "_orig_mod", model)
+        d = self.decay
+        for k, v in raw.state_dict().items():
+            s = self.shadow[k]
+            if k in self.param_keys and s.is_floating_point():
+                s.mul_(d).add_(v.detach().to(dtype=s.dtype, device=s.device), alpha=1.0 - d)
+            else:
+                s.copy_(v.detach().to(dtype=s.dtype, device=s.device))
+
+    def state_dict(self) -> dict[str, torch.Tensor]:
+        return {k: v.detach().clone() for k, v in self.shadow.items()}
+
+    def load_state_dict(self, sd: dict[str, torch.Tensor]) -> None:
+        for k, v in sd.items():
+            if k in self.shadow:
+                s = self.shadow[k]
+                s.copy_(v.detach().to(dtype=s.dtype, device=s.device))
+
+    @contextlib.contextmanager
+    def apply(self, model: torch.nn.Module):
+        raw = getattr(model, "_orig_mod", model)
+        backup = {k: v.detach().clone() for k, v in raw.state_dict().items()}
+        raw.load_state_dict(self.shadow, strict=True)
+        try:
+            yield raw
+        finally:
+            raw.load_state_dict(backup, strict=True)
+
+
+def _resolve_resume_path(resume_arg: str | None, out_dir: str) -> str | None:
+    if not resume_arg:
+        return None
+    if resume_arg == "auto":
+        cand = os.path.join(out_dir, "last.pt")
+        return cand if os.path.exists(cand) else None
+    return resume_arg
 
 
 @torch.no_grad()
@@ -76,7 +126,7 @@ def validate(model, stft, pairs, cfg, device, examples_dir=None, dnsmos=None):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", default="configs/crn48k.yaml")
-    ap.add_argument("--resume")
+    ap.add_argument("--resume", help="checkpoint path or 'auto' to resume from <out_dir>/last.pt if present")
     ap.add_argument("--dnsmos-dir", default="data/dnsmos", help="folder with sig_bak_ovr.onnx (optional)")
     ap.add_argument("overrides", nargs="*", help="key=value, e.g. train.batch=8")
     a = ap.parse_args()
@@ -90,14 +140,21 @@ def main():
         torch.set_num_threads(t.threads)
     device = pick_device(t.device)
     use_amp = t.amp and device.type == "cuda"
+    use_bf16 = bool(t.bf16 and use_amp and torch.cuda.is_available() and torch.cuda.is_bf16_supported())
+    amp_dtype = torch.bfloat16 if use_bf16 else torch.float16
+    use_scaler = use_amp and not use_bf16
+    grad_accum = max(1, int(t.grad_accum))
 
     stft = Stft(cfg.stft.n_fft, cfg.stft.hop, cfg.stft.window).to(device)
-    model = build_model(cfg).to(device)
+    raw_model = build_model(cfg).to(device)
     crit = EnhancementLoss(cfg).to(device)
-    n_par = sum(p.numel() for p in model.parameters())
+    n_par = sum(p.numel() for p in raw_model.parameters())
+    amp_tag = f" + {'bf16' if use_bf16 else 'fp16'}" if use_amp else ""
+    flags = (f" + accum({grad_accum})" if grad_accum > 1 else "") + (
+        f" + ema({t.ema_decay})" if t.ema_decay > 0 else "") + (" + compile" if t.compile else "")
     print(f"model {cfg.model.name}: {n_par / 1e6:.2f} M parameters, {cfg.data.sample_rate} Hz, "
-          f"latency {stft.latency() / cfg.data.sample_rate * 1000:.1f} ms, visible bins {model.speech_bins}/{model.F}, "
-          f"device {device}{' + AMP' if use_amp else ''}", flush=True)
+          f"latency {stft.latency() / cfg.data.sample_rate * 1000:.1f} ms, visible bins {raw_model.speech_bins}/{raw_model.F}, "
+          f"device {device}{amp_tag}{flags}", flush=True)
 
     corpus = Corpus(cfg.data.speech_dirs, cfg.data.noise_dirs, cfg.data.rir_dirs)
     print(f"train corpus: {len(corpus.speech)} speech, {len(corpus.noise)} noise, {len(corpus.rir)} RIR files", flush=True)
@@ -112,66 +169,108 @@ def main():
     except Exception:
         pass
 
-    opt = torch.optim.AdamW(model.parameters(), lr=t.lr, weight_decay=t.weight_decay)
+    opt = torch.optim.AdamW(raw_model.parameters(), lr=t.lr, weight_decay=t.weight_decay)
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: lr_lambda(s, t.steps, t.warmup))
-    scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
+    scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
     step, best = 0, -1e9
-    if a.resume:
-        ck = torch.load(a.resume, map_location=device, weights_only=True)
-        model.load_state_dict(ck["model"])
+    resume_path = _resolve_resume_path(a.resume, t.out_dir)
+    if a.resume == "auto" and resume_path is None:
+        print(f"--resume auto: no checkpoint at {os.path.join(t.out_dir, 'last.pt')}, starting fresh", flush=True)
+
+    if resume_path:
+        ck = torch.load(resume_path, map_location=device, weights_only=True)
+        raw_model.load_state_dict(ck["model"])
         if ck.get("opt"):
             opt.load_state_dict(ck["opt"])
+        if ck.get("sched"):
             sched.load_state_dict(ck["sched"])
+        if ck.get("scaler") and use_scaler:
+            scaler.load_state_dict(ck["scaler"])
         step = ck["step"]
         best = ck["best"] if ck.get("best") is not None else -1e9
-        print(f"resumed at step {step}", flush=True)
-    elif hasattr(model, "set_normalisation"):                # nsnet: feature standardisation from real batches
-        feats = [model.features(stft(next(it)[0].to(device))) for _ in range(4)]
-        model.set_normalisation(torch.cat(feats, 1))
+        ema = ModelEma(raw_model, t.ema_decay) if t.ema_decay > 0 else None
+        if ema is not None and ck.get("ema_state_dict") is not None:
+            ema.load_state_dict(ck["ema_state_dict"])
+        print(f"resumed from {resume_path} at step {step} (best {best:.3f})", flush=True)
+    else:
+        if hasattr(raw_model, "set_normalisation"):            # nsnet / erbdf / dfnet_sota: feature standardisation
+            feats = [raw_model.features(stft(next(it)[0].to(device))) for _ in range(4)]
+            raw_model.set_normalisation(torch.cat(feats, 1))
+        ema = ModelEma(raw_model, t.ema_decay) if t.ema_decay > 0 else None
+
+    if step >= t.steps:
+        print(f"already at step {step} >= {t.steps}; nothing to do", flush=True)
+        return
+
+    train_model = torch.compile(raw_model) if t.compile else raw_model
 
     log_path = os.path.join(t.out_dir, "log.csv")
-    new_log = not os.path.exists(log_path) or not a.resume
-    with open(log_path, "w" if new_log else "a", newline="") as logf:
+    new_log = not os.path.exists(log_path) or not resume_path
+    with open(log_path, "w" if new_log else "a", newline="", encoding="utf-8") as logf:
         log = csv.writer(logf)
         if new_log:
-            log.writerow(["step", "time_s", "lr", "loss", "mrstft", "sisdr", "spec", "vad", "val_sisdr", "val_sisdr_gain", "real_dnsmos_ovrl"])
+            log.writerow(["step", "time_s", "lr", "loss", "mrstft", "sisdr", "spec", "asym", "vad",
+                          "val_sisdr", "val_sisdr_gain", "real_dnsmos_ovrl"])
         t0, run = time.time(), None
-        model.train()
+        train_model.train()
         while step < t.steps:
-            noisy, clean, vad = (z.to(device, non_blocking=True) for z in next(it))
-            X, Xc = stft(noisy), stft(clean)
-            with torch.autocast(device.type, dtype=torch.float16, enabled=use_amp):
-                Y, extras = model(X)
-            Y = Y.to(torch.complex64)
-            est = stft.inverse(Y, noisy.shape[-1])
-            loss, parts = crit(est, clean, noisy, Y, Xc, extras, vad, model.speech_bins)
             opt.zero_grad(set_to_none=True)
-            scaler.scale(loss).backward()
-            scaler.unscale_(opt)
-            torch.nn.utils.clip_grad_norm_(model.parameters(), t.grad_clip)
-            scaler.step(opt)
-            scaler.update()
+            step_loss = 0.0
+            parts_acc: dict[str, float] = {}
+            for _ in range(grad_accum):
+                noisy, clean, vad = (z.to(device, non_blocking=True) for z in next(it))
+                X, Xc = stft(noisy), stft(clean)
+                with torch.autocast(device.type, dtype=amp_dtype, enabled=use_amp):
+                    Y, extras = train_model(X)
+                Y = Y.to(torch.complex64)
+                est = stft.inverse(Y, noisy.shape[-1])
+                loss, parts = crit(est, clean, noisy, Y, Xc, extras, vad, raw_model.speech_bins)
+                scaled_loss = loss / grad_accum
+                if use_scaler:
+                    scaler.scale(scaled_loss).backward()
+                else:
+                    scaled_loss.backward()
+                step_loss += float(loss.detach()) / grad_accum
+                for k, v in parts.items():
+                    parts_acc[k] = parts_acc.get(k, 0.0) + v / grad_accum
+            if use_scaler:
+                scaler.unscale_(opt)
+            torch.nn.utils.clip_grad_norm_(raw_model.parameters(), t.grad_clip)
+            if use_scaler:
+                scaler.step(opt)
+                scaler.update()
+            else:
+                opt.step()
             sched.step()
+            if ema is not None:
+                ema.update(raw_model)
             step += 1
-            run = loss.item() if run is None else 0.98 * run + 0.02 * loss.item()
+            run = step_loss if run is None else 0.98 * run + 0.02 * step_loss
             if step % t.log_every == 0:
-                print(f"step {step} loss {run:.4f} " + " ".join(f"{k} {v:.3f}" for k, v in parts.items())
+                print(f"step {step} loss {run:.4f} " + " ".join(f"{k} {v:.3f}" for k, v in parts_acc.items())
                       + f" lr {sched.get_last_lr()[0]:.2e} {time.time() - t0:.0f}s", flush=True)
-                log.writerow([step, round(time.time() - t0), sched.get_last_lr()[0], run, parts.get("mrstft"),
-                              parts.get("sisdr"), parts.get("spec"), parts.get("vad"), "", "", ""])
+                log.writerow([step, round(time.time() - t0), sched.get_last_lr()[0], run, parts_acc.get("mrstft"),
+                              parts_acc.get("sisdr"), parts_acc.get("spec"), parts_acc.get("asym"),
+                              parts_acc.get("vad"), "", "", ""])
                 logf.flush()
             if step % t.val_every == 0 or step == t.steps:
                 ex = os.path.join(t.out_dir, "examples", f"step{step:06d}")
-                r = validate(model, stft, val_pairs, cfg, device, ex, dnsmos)
+                if ema is not None:
+                    with ema.apply(raw_model):
+                        r = validate(raw_model, stft, val_pairs, cfg, device, ex, dnsmos)
+                else:
+                    r = validate(raw_model, stft, val_pairs, cfg, device, ex, dnsmos)
+                train_model.train()
                 print(f"VAL step {step}: " + ", ".join(f"{k} {v:.3f}" for k, v in r.items()), flush=True)
-                log.writerow([step, round(time.time() - t0), "", "", "", "", "", "", r["val_sisdr"], r["val_sisdr_gain"],
-                              r.get("real_dnsmos_ovrl", "")])
+                log.writerow([step, round(time.time() - t0), "", "", "", "", "", "", "",
+                              r["val_sisdr"], r["val_sisdr_gain"], r.get("real_dnsmos_ovrl", "")])
                 logf.flush()
                 if r["val_sisdr"] > best:
                     best = r["val_sisdr"]
-                    checkpoint.save(os.path.join(t.out_dir, "best.pt"), model, cfg, step, best=best)
+                    checkpoint.save(os.path.join(t.out_dir, "best.pt"), raw_model, cfg, step, best=best, ema=ema)
             if step % t.ckpt_every == 0 or step == t.steps:
-                checkpoint.save(os.path.join(t.out_dir, "last.pt"), model, cfg, step, opt, sched, best)
+                checkpoint.save(os.path.join(t.out_dir, "last.pt"), raw_model, cfg, step, opt, sched, best,
+                                ema=ema, scaler=scaler if use_scaler else None)
 
 
 if __name__ == "__main__":

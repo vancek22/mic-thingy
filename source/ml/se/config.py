@@ -46,7 +46,7 @@ class StftConfig:
 
 @dataclass
 class ModelConfig:
-    name: str = "crn"                   # crn | nsnet | erbdf
+    name: str = "crn"                   # crn | nsnet | erbdf | dfnet_sota
     # nsnet (GRU mask over spectrum bins; the model mic thingy runs in C)
     hidden: int = 128
     bins: int = 0                       # bins the net sees/predicts, 0 = all (or up to speech_max_hz)
@@ -59,11 +59,15 @@ class ModelConfig:
     rnn_layers: int = 2
     mask: str = "complex"               # complex | magnitude
     compress: float = 0.3               # power-law compression of the input magnitude
-    # erbdf (ERB-band gains + deep filtering of the low bins; also uses hidden, compress, hf_*)
+    # erbdf / dfnet_sota (ERB-band gains + deep filtering of the low bins; also uses hidden, compress, hf_*)
     bands: int = 32                     # ERB bands over the visible bins
     df_max_hz: float = 4800.0           # bins below this get the complex multi-frame filter
     df_order: int = 5                   # taps (current + past frames); 0 = band gains only
     conv_ch: int = 16
+    # dfnet_sota (dual-path time-frequency U-Net)
+    dp_blocks: int = 4
+    dp_ch: int = 96
+    enc_ch: int = 32
 
 
 @dataclass
@@ -73,7 +77,8 @@ class LossConfig:
     w_sisdr: float = 0.02               # SI-SDR is in dB, ~20x the size of the other terms
     w_spec: float = 1.0                 # compressed complex spectral loss on the model's own STFT
     spec_compress: float = 0.3
-    w_vad: float = 0.1                  # nsnet, erbdf: speech-presence head
+    w_asym: float = 0.0                 # asymmetric over-suppression penalty on compressed magnitude
+    w_vad: float = 0.1                  # nsnet, erbdf, dfnet_sota: speech-presence head
     band_limit: bool = True             # score only bins the training speech fills (speech_max_hz)
 
 
@@ -82,11 +87,15 @@ class TrainConfig:
     out_dir: str = "runs/default"
     steps: int = 50000
     batch: int = 16
+    grad_accum: int = 1                 # gradient accumulation micro-steps per optimizer step
     lr: float = 1e-3
     weight_decay: float = 1e-4
     warmup: float = 0.03
     grad_clip: float = 5.0
-    amp: bool = True                    # CUDA: fp16 autocast + GradScaler; CPU: bf16 autocast if supported
+    amp: bool = True                    # CUDA: fp16/bf16 autocast; CPU: disabled
+    bf16: bool = False                  # CUDA: prefer bfloat16 autocast when supported (Ampere/L4/A100)
+    compile: bool = False               # optional torch.compile(model)
+    ema_decay: float = 0.0              # 0.0 disables EMA; e.g. 0.999 enables ModelEma
     threads: int = 0                    # torch CPU threads, 0 = default
     log_every: int = 50
     val_every: int = 1000
@@ -136,6 +145,10 @@ def load_config(path: str | None = None, overrides: List[str] | None = None) -> 
         setattr(node, parts[-1], _parse_value(val))
     if cfg.data.sample_rate not in (16000, 48000):
         raise ValueError("data.sample_rate must be 16000 or 48000")
+    if cfg.train.grad_accum < 1:
+        raise ValueError("train.grad_accum must be >= 1")
+    if not (0.0 <= cfg.train.ema_decay < 1.0):
+        raise ValueError("train.ema_decay must be in [0.0, 1.0)")
     return cfg
 
 

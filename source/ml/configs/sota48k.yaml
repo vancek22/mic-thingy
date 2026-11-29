@@ -1,0 +1,63 @@
+# Full-band 48 kHz SOTA speech enhancement + dereverberation (se/models/dfnet_sota.py).
+# Trained on VCTK (48 kHz studio speech) + DEMAND (48 kHz noise) + OpenSLR 28 RIRS_NOISES.
+# Supports cloud GPU training with auto-resume:
+#   python train.py --config configs/sota48k.yaml --resume auto
+data:
+  sample_rate: 48000
+  segment_s: 3.0
+  speech_max_hz: 0.0
+  dereverb: true
+  p_rir: 0.35
+  p_synth_noise: 0.25
+  p_second_noise: 0.35
+  snr_min: -5.0
+  snr_max: 20.0
+  speech_dirs: [data/vctk_train]
+  noise_dirs: [data/demand_train, data/RIRS_NOISES/pointsource_noises]
+  rir_dirs: [data/RIRS_NOISES/simulated_rirs, data/RIRS_NOISES/real_rirs_isotropic_noises]
+  val_speech_dirs: [data/vctk_val]
+  val_noise_dirs: [data/demand_val]
+  real_dirs: [data/real]
+  num_workers: 4
+  val_items: 64
+
+stft:
+  n_fft: 960
+  hop: 480
+  window: vorbis
+
+model:
+  name: dfnet_sota
+  bands: 48
+  df_max_hz: 9600.0
+  df_order: 5
+  dp_blocks: 4
+  dp_ch: 96
+  enc_ch: 32
+  compress: 0.3
+
+loss:
+  w_mrstft: 1.0
+  mrstft_ffts: [512, 1024, 2048, 4096]
+  w_sisdr: 0.02
+  w_spec: 1.0
+  spec_compress: 0.3
+  w_asym: 0.25
+  w_vad: 0.1
+  band_limit: false
+
+train:
+  out_dir: runs/sota48k
+  steps: 80000
+  batch: 16
+  grad_accum: 2
+  lr: 1.0e-3
+  weight_decay: 1.0e-4
+  warmup: 0.03
+  grad_clip: 5.0
+  amp: true
+  bf16: true
+  ema_decay: 0.999
+  log_every: 50
+  val_every: 2000
+  ckpt_every: 2000

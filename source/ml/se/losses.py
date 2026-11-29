@@ -3,6 +3,7 @@
 total = w_mrstft * multi-resolution STFT (spectral convergence + log magnitude)
       + w_sisdr  * (-SI-SDR)
       + w_spec   * compressed complex spectral loss on the model's own STFT (magnitude^c with phase)
+      + w_asym   * asymmetric over-attenuation penalty on compressed magnitude (preserves speech SIG)
       + w_vad    * speech-presence BCE (models that predict it)
 
 Band limit: when the clean speech is band-limited (speech_max_hz > 0), the time-domain losses compare
@@ -44,9 +45,10 @@ class MultiResStft(torch.nn.Module):
         """Signals are level-normalised by the noisy input (RMS ~1). Spectral convergence is per item with the
         denominator floored by a tenth of the noisy spectrum's norm: in a noise-only or mostly-pause example the
         target's norm is ~0 and the plain ratio explodes. The log magnitudes are floored at -80 dB re the input."""
+        est, ref, noisy = est.float(), ref.float(), noisy.float()
         loss = 0.0
         for n in self.ffts:
-            w = getattr(self, f"w{n}")
+            w = getattr(self, f"w{n}").to(dtype=est.dtype)
             E = torch.stft(est, n, n // 4, window=w, return_complex=True).abs()
             R = torch.stft(ref, n, n // 4, window=w, return_complex=True).abs()
             N = torch.stft(noisy, n, n // 4, window=w, return_complex=True).abs()
@@ -87,7 +89,7 @@ class EnhancementLoss(torch.nn.Module):
             if has.any():
                 parts["sisdr"] = si_sdr(e[has], r[has]).mean()
                 total = total - L.w_sisdr * parts["sisdr"]
-        if L.w_spec:
+        if L.w_spec or L.w_asym:
             c = L.spec_compress
             sc = s.unsqueeze(-1)
             Yb, Xb = Y[:, :spec_bins] / sc, Xc[:, :spec_bins] / sc
@@ -98,8 +100,12 @@ class EnhancementLoss(torch.nn.Module):
 
             ym, yc = comp(Yb)
             xm, xc = comp(Xb)
-            parts["spec"] = F.mse_loss(ym, xm) + 0.3 * F.mse_loss(torch.view_as_real(yc), torch.view_as_real(xc))
-            total = total + L.w_spec * parts["spec"]
+            if L.w_spec:
+                parts["spec"] = F.mse_loss(ym, xm) + 0.3 * F.mse_loss(torch.view_as_real(yc), torch.view_as_real(xc))
+                total = total + L.w_spec * parts["spec"]
+            if L.w_asym:
+                parts["asym"] = F.relu(xm - ym).pow(2).mean()
+                total = total + L.w_asym * parts["asym"]
         if L.w_vad and extras.get("vad") is not None and vad_target is not None:
             v = extras["vad"]
             n = min(v.shape[1], vad_target.shape[1])
