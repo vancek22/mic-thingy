@@ -3,6 +3,7 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#include "dsp/dfnet_sota.h"
 #include "dsp/dsp_util.h"
 #include "dsp/erbdf.h"
 #include "dsp/fft960.h"
@@ -13,7 +14,7 @@
 static const FxParamInfo k_params[] = {
     { "wet",   "",   0.0f,   1.0f,  1.0f,   0 },
     { "floor", "dB", -60.0f, 0.0f,  -40.0f, 0 },
-    { "model", "",   0.0f,  1.0f,  0.0f,   1 },        /* 0 = nsnet, 1 = erbdf (ERB bands + deep filtering) */
+    { "model", "",   0.0f,   2.0f,  0.0f,   0 },        /* 0 = nsnet, 1 = erbdf, 2 = sota48k (DFNetSota) */
 };
 
 typedef struct {
@@ -25,9 +26,10 @@ typedef struct {
     float re[FN], im[FN];
     float feat[VF_NN_NB], gains[VF_NN_NB];
     float wet, floor_lin;
-    int model;                       /* 0 = nsnet (nn), 1 = erbdf; the other net is idle and keeps no stale state */
+    int model;                       /* 0 = nsnet, 1 = erbdf, 2 = sota48k */
     VfErbDf erb;
-    float yr[VF_ERB_MAXV], yi[VF_ERB_MAXV];
+    VfSota sota;
+    float yr[NBIN], yi[NBIN];
 } NnState;
 
 static int nn_init(Fx *fx, int sr)
@@ -37,7 +39,8 @@ static int nn_init(Fx *fx, int sr)
     if (sr != VF_SAMPLE_RATE) return -1;
     NnState *s = (NnState *)calloc(1, sizeof *s);
     if (!s) return -1;
-    if (vf_nn_init(&s->nn, w) != 0 || vf_erbdf_init(&s->erb, &vf_erbdf_default) != 0) { free(s); return -1; }
+    if (vf_nn_init(&s->nn, w) != 0 || vf_erbdf_init(&s->erb, &vf_erbdf_default) != 0 ||
+        vf_sota_init(&s->sota, &vf_sota_default) != 0) { free(s); return -1; }
     vf_fft_init(&s->fft);
     for (int i = 0; i < FN; i++) {
         const double a = sin(3.14159265358979323846 * (i + 0.5) / FN);
@@ -78,7 +81,7 @@ static void nn_process(Fx *fx, float *buf, int n, FxFrameCtx *ctx)
             s->re[k] *= g; s->im[k] *= g;
             if (k > 0 && k < FN / 2) { s->re[FN - k] *= g; s->im[FN - k] *= g; }
         }
-    } else {
+    } else if (s->model == 1) {
         /* erbdf: complex output (deep filtering) for the bins the net sees, the mean stage-1 gain above them */
         float hf;
         const int V = s->erb.w->V;
@@ -89,6 +92,15 @@ static void nn_process(Fx *fx, float *buf, int n, FxFrameCtx *ctx)
             if (k < V) { s->re[k] = s->yr[k]; s->im[k] = s->yi[k]; }
             else { s->re[k] *= hf; s->im[k] *= hf; }
             if (k > 0 && k < FN / 2) { s->re[FN - k] = s->re[k]; s->im[FN - k] = -s->im[k]; }   /* conjugate half */
+        }
+    } else {
+        /* sota48k (DFNetSota): full-band 0..24 kHz (all 481 bins) + 9.6 kHz complex deep filter */
+        ctx->vad_prob = vf_sota_step(&s->sota, s->re, s->im, fl, s->yr, s->yi);
+        ctx->vad_valid = 1;
+        for (int k = 0; k < NBIN; k++) {
+            s->re[k] = s->yr[k];
+            s->im[k] = s->yi[k];
+            if (k > 0 && k < FN / 2) { s->re[FN - k] = s->re[k]; s->im[FN - k] = -s->im[k]; }
         }
     }
     vf_fft(&s->fft, s->re, s->im, 1);
@@ -109,9 +121,11 @@ static void nn_set_param(Fx *fx, int id, float v)
     if (id == NN_PARAM_WET) s->wet = vf_clampf(v, 0.0f, 1.0f);
     if (id == NN_PARAM_FLOOR) s->floor_lin = vf_db_to_lin(vf_clampf(v, -60.0f, 0.0f));
     if (id == NN_PARAM_MODEL) {
-        const int m = v >= 0.5f;
+        const int m = (int)(vf_clampf(v, 0.0f, 2.0f) + 0.5f);
         if (m != s->model) {                        /* start the newly chosen net from silence, not from old states */
-            if (m) vf_erbdf_reset(&s->erb); else vf_nn_reset(&s->nn);
+            if (m == 0) vf_nn_reset(&s->nn);
+            else if (m == 1) vf_erbdf_reset(&s->erb);
+            else vf_sota_reset(&s->sota);
             s->model = m;
         }
     }
@@ -123,6 +137,7 @@ static void nn_reset(Fx *fx)
     if (!s) return;
     vf_nn_reset(&s->nn);
     vf_erbdf_reset(&s->erb);
+    vf_sota_reset(&s->sota);
     memset(s->prev, 0, sizeof s->prev);
     memset(s->ola, 0, sizeof s->ola);
 }

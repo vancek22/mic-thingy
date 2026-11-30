@@ -20,6 +20,17 @@ static float dot_c(const float *a, const float *b, int n)
     return t;
 }
 
+static float dot_i8_c(const int8_t *q, const float *x, int n)
+{
+    float s[8] = { 0 };
+    int i = 0;
+    for (; i + 8 <= n; i += 8)
+        for (int k = 0; k < 8; k++) s[k] += (float)q[i + k] * x[i + k];
+    float t = ((s[0] + s[4]) + (s[1] + s[5])) + ((s[2] + s[6]) + (s[3] + s[7]));
+    for (; i < n; i++) t += (float)q[i] * x[i];
+    return t;
+}
+
 static void axpy_c(float *y, const float *x, float g, int n)
 {
     for (int i = 0; i < n; i++) y[i] += g * x[i];
@@ -43,6 +54,31 @@ static float dot_avx2(const float *a, const float *b, int n)
     lo = _mm_add_ss(lo, _mm_shuffle_ps(lo, lo, 1));
     float t = _mm_cvtss_f32(lo);
     for (; i < n; i++) t += a[i] * b[i];
+    return t;
+}
+
+__attribute__((target("avx2,fma")))
+static float dot_i8_avx2(const int8_t *q, const float *x, int n)
+{
+    __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
+    int i = 0;
+    for (; i + 16 <= n; i += 16) {
+        __m256 w0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i *)(q + i))));
+        __m256 w1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i *)(q + i + 8))));
+        acc0 = _mm256_fmadd_ps(w0, _mm256_loadu_ps(x + i), acc0);
+        acc1 = _mm256_fmadd_ps(w1, _mm256_loadu_ps(x + i + 8), acc1);
+    }
+    for (; i + 8 <= n; i += 8) {
+        __m256 w0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i *)(q + i))));
+        acc0 = _mm256_fmadd_ps(w0, _mm256_loadu_ps(x + i), acc0);
+    }
+    acc0 = _mm256_add_ps(acc0, acc1);
+    __m128 lo = _mm256_castps256_ps128(acc0), hi = _mm256_extractf128_ps(acc0, 1);
+    lo = _mm_add_ps(lo, hi);
+    lo = _mm_add_ps(lo, _mm_movehl_ps(lo, lo));
+    lo = _mm_add_ss(lo, _mm_shuffle_ps(lo, lo, 1));
+    float t = _mm_cvtss_f32(lo);
+    for (; i < n; i++) t += (float)q[i] * x[i];
     return t;
 }
 
@@ -85,6 +121,14 @@ float vf_dot(const float *a, const float *b, int n)
     if (vf_simd_avx2()) return dot_avx2(a, b, n);
 #endif
     return dot_c(a, b, n);
+}
+
+float vf_dot_i8(const int8_t *q, const float *x, int n)
+{
+#ifdef VF_HAVE_AVX2_KERNELS
+    if (vf_simd_avx2()) return dot_i8_avx2(q, x, n);
+#endif
+    return dot_i8_c(q, x, n);
 }
 
 void vf_axpy(float *y, const float *x, float g, int n)

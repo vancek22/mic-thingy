@@ -739,6 +739,8 @@ static void test_chain_defaults(void)
 #include "nn_golden.h"
 #include "dsp/erbdf.h"
 #include "erbdf_golden.h"
+#include "dsp/dfnet_sota.h"
+#include "sota_golden.h"
 
 static float golden_x(long i)
 {
@@ -856,8 +858,8 @@ static void test_erbdf(void)
     static Fx fx;
     fx_nn_make(&fx);
     CHECK(fx.init(&fx, SR) == 0, "nn init with both nets");
-    CHECK(fx.n_params == 3 && fx.params[NN_PARAM_MODEL].toggle == 1 && fx.params[NN_PARAM_MODEL].def == 0.0f,
-          "model is a toggle that defaults to nsnet");
+    CHECK(fx.n_params == 3 && fx.params[NN_PARAM_MODEL].max == 2.0f && fx.params[NN_PARAM_MODEL].def == 0.0f,
+          "model selects 0..2 and defaults to nsnet");
     static float buf[VF_FRAME_SIZE * 60];
     for (int i = 0; i < VF_FRAME_SIZE * 60; i++) buf[i] = 0.3f * (float)sin(2 * PI * 300 * i / 48000.0) + noise() * 0.1f;
     FxFrameCtx ctx = { 0 };
@@ -872,6 +874,52 @@ static void test_erbdf(void)
     CHECK(finite, "output stays finite and bounded across model switches");
     CHECK(ctx.vad_valid == 1 && ctx.vad_prob >= 0.0f && ctx.vad_prob <= 1.0f, "erbdf writes the voice probability");
     CHECK(atomic_load(&fx.latency) == NN_DELAY_SAMPLES, "latency is the same for both models");
+    fx.destroy(&fx);
+}
+
+static void test_sota(void)
+{
+    printf("sota48k (DFNetSota) denoiser (torch parity, int8 quant, model switch)\n");
+    static VfSota net;
+    CHECK(vf_sota_init(&net, &vf_sota_default) == 0, "sota weights fit the buffers");
+    const int V = vf_sota_default.V, NBINS = SOTA_GOLDEN_BINS;
+    static float re[VF_SOTA_V], im[VF_SOTA_V], yr[VF_SOTA_V], yi[VF_SOTA_V];
+    double worst_active = 0, worst_silent = 0, vworst = 0;
+    for (int t = 0; t < SOTA_GOLDEN_FRAMES; t++) {
+        const float *X = sota_golden_x + (long)t * NBINS * 2, *Y = sota_golden_y + (long)t * NBINS * 2;
+        for (int k = 0; k < V; k++) { re[k] = X[2 * k]; im[k] = X[2 * k + 1]; }
+        const float v = vf_sota_step(&net, re, im, 0.0f, yr, yi);
+        double ymax = 1e-12, fdiff = 0;
+        for (int k = 0; k < NBINS; k++) ymax = fmax(ymax, fabs(Y[2 * k]) + fabs(Y[2 * k + 1]));
+        for (int k = 0; k < NBINS; k++)
+            fdiff = fmax(fdiff, fabs(yr[k] - Y[2 * k]) + fabs(yi[k] - Y[2 * k + 1]));
+        if (t >= 1 && ymax > 1e-3) worst_active = fmax(worst_active, fdiff / ymax);
+        else if (ymax <= 1e-3) worst_silent = fmax(worst_silent, fdiff);
+        vworst = fmax(vworst, fabs(v - sota_golden_vad[t]));
+    }
+    CHECK(worst_active < 2e-2, "sota48k int8 active-frame diff vs torch is %.2g (relative)", worst_active);
+    CHECK(worst_silent < 1e-4, "sota48k int8 suppressed-frame diff vs torch is %.2g (abs)", worst_silent);
+    CHECK(vworst < 1e-2, "sota48k int8 voice probability diff vs torch is %.2g", vworst);
+    printf("  max diff vs torch (int8): active %.2g (rel), silent %.2g (abs), vad %.2g\n",
+           worst_active, worst_silent, vworst);
+
+    static Fx fx;
+    fx_nn_make(&fx);
+    CHECK(fx.init(&fx, SR) == 0, "nn init with sota48k");
+    static float buf[VF_FRAME_SIZE * 40];
+    for (int i = 0; i < VF_FRAME_SIZE * 40; i++) buf[i] = 0.3f * (float)sin(2 * PI * 300 * i / 48000.0) + noise() * 0.1f;
+    FxFrameCtx ctx = { 0 };
+    int finite = 1;
+    for (int b = 0; b < 40; b++) {
+        if (b == 5) fx.set_param(&fx, NN_PARAM_MODEL, 2.0f);
+        if (b == 20) fx.set_param(&fx, NN_PARAM_MODEL, 1.0f);
+        if (b == 30) fx.set_param(&fx, NN_PARAM_MODEL, 2.0f);
+        fx.process(&fx, buf + b * VF_FRAME_SIZE, VF_FRAME_SIZE, &ctx);
+        for (int i = 0; i < VF_FRAME_SIZE; i++)
+            if (!isfinite(buf[b * VF_FRAME_SIZE + i]) || fabsf(buf[b * VF_FRAME_SIZE + i]) > 4.0f) finite = 0;
+    }
+    CHECK(finite, "sota48k output stays finite and bounded across model switches");
+    CHECK(ctx.vad_valid == 1 && ctx.vad_prob >= 0.0f && ctx.vad_prob <= 1.0f, "sota48k writes voice probability");
     fx.destroy(&fx);
 }
 
@@ -891,6 +939,7 @@ int main(void)
     test_voice();
     test_nn();
     test_erbdf();
+    test_sota();
     printf(g_fail ? "\n%d check(s) FAILED\n" : "\nall checks passed\n", g_fail);
     return g_fail ? 1 : 0;
 }
